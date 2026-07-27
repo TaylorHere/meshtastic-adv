@@ -1,0 +1,21 @@
+--- a/src/platform/esp32/main-esp32.cpp
++++ b/src/platform/esp32/main-esp32.cpp
+@@ -1,5 +1,6 @@
+ #include "PowerFSM.h"
+ #include "PowerMon.h"
++#include "advui/AdvUI.h" // advui-inject-companionbt
+ #include "configuration.h"
+ #include "esp_task_wdt.h"
+ #include "main.h"
+@@ -53,6 +54,11 @@
+ 
+ static bool shouldReleaseBluetoothMemory()
+ {
++    // advui-inject-companionbt: companion mode is a BLE *central* to another
++    // node. The phone peripheral stays off, but the controller DRAM must not
++    // be released or BLEDevice::init / scan / SMP pairing will abort on boot.
++    if (advui_companion_mode())
++        return false;
+     // On ESP32 targets WiFi and BLE share radio resources. When WiFi is configured for this boot,
+     // BLE will not be started, so its reserved memory can be returned to the heap until reboot.
+     if (isNetworkConfiguredToDisableBluetooth()) {

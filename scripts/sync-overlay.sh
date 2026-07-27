@@ -104,4 +104,22 @@ if [ -f "$ND" ] && ! grep -q 'advui-inject-oomsave' "$ND"; then
   echo "injected advui oom-save patch into NodeDB.cpp"
 fi
 
+# ESP32 Bluetooth memory gate: companion mode needs the BLE controller DRAM as a
+# central even though the phone peripheral is off. Without this carve-out,
+# disabling the peripheral would release the stack and the next BLEDevice::init
+# aborts into a black-screen reboot loop (RGB ambient LED still flashing).
+ESP32="$FW/src/platform/esp32/main-esp32.cpp"
+if [ -f "$ESP32" ] && ! grep -q 'advui-inject-companionbt' "$ESP32"; then
+  git -C "$FW" apply "$ROOT/overlay/patches/esp32-companion-bt-mem.patch"
+  echo "injected advui companion-BT memory carve-out into main-esp32.cpp"
+fi
+
+# main.cpp: after NodeDB loads prefs and before Bluetooth memory may be released,
+# park the phone peripheral when companion mode is selected so PowerFSM never
+# starts NimbleBluetooth on top of the heap the central link needs.
+if [ -f "$MC" ] && ! grep -q 'advui-inject-companion' "$MC"; then
+  perl -0pi -e 's{(nodeDB = new NodeDB;\n#ifdef ARCH_ESP32\n)}{$1    advuiPrepareCompanionBoot(); // advui-inject-companion\n}' "$MC"
+  echo "injected advui companion early-boot hook into main.cpp"
+fi
+
 echo "overlay synced into $FW"

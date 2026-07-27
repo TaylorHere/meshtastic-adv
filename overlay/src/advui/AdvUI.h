@@ -208,3 +208,8 @@ class AdvUI : public concurrency::OSThread
 void advuiSetup();
 
 } // namespace advui
+
+// Global (not namespaced): called from NodeDB MAX_NUM_NODES, main.cpp early boot,
+// and the ESP32 Bluetooth memory-release gate — all before the UI thread exists.
+bool advui_companion_mode();
+void advuiPrepareCompanionBoot();

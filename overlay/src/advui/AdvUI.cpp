@@ -389,7 +389,9 @@ int32_t g_utcOffsetMin = 0;
 // the message-file header stays format-frozen. Load/save live further down,
 // after the option table that bounds the value.
 uint8_t g_nodeSort = 0;
+uint8_t g_nodeFilter = 0; // kFilterOpts value — All / Online / LoRa / …
 const char *kUiCfgPath = "/advui_ui.bin";
+void saveUiCfg(); // defined after the option tables it persists
 int32_t g_screenOffSec = 300; // screen auto-off timeout; 0 = never
 
 enum InputMode : uint8_t {
@@ -554,6 +556,43 @@ void drawBoltGlyph(lgfx::LGFXBase *g, int x, int y, uint16_t color)
                                        {3, 2}, {2, 2}, {1, 2}, {0, 5}, {2, 2}, {1, 2}, {0, 2}};
     for (size_t i = 0; i < sizeof(kRows) / sizeof(kRows[0]); i++)
         g->drawFastHLine(x + kRows[i][0], y + (int)i, kRows[i][1], color);
+}
+
+// Compact GPS readout for the header, right-aligned ending at `right` (sits just
+// left of the battery / charge bolt — the USB-power end of the Cardputer).
+// Hidden when GPS is off/absent. Returns the pixel width used (0 if nothing drawn).
+int drawGpsStatus(lgfx::LGFXBase *g, int right, int y)
+{
+#if defined(HAS_GPS) && !MESHTASTIC_EXCLUDE_GPS
+    if (config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_DISABLED ||
+        config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT)
+        return 0;
+    char buf[10];
+    uint16_t col;
+    if (config.position.fixed_position) {
+        strcpy(buf, "Fix");
+        col = 0x07FF; // cyan: fixed position, no live fix needed
+    } else if (!gpsStatus || !gpsStatus->getIsConnected()) {
+        strcpy(buf, "GPS?");
+        col = 0x8410; // gray: module quiet / not talking
+    } else if (!gpsStatus->getHasLock()) {
+        strcpy(buf, "GPS");
+        col = 0xFFE0; // yellow: searching
+    } else {
+        snprintf(buf, sizeof(buf), "%usat", (unsigned)gpsStatus->getNumSatellites());
+        col = 0x07E0; // green: locked
+    }
+    int tw = g->textWidth(buf);
+    g->setTextColor(col);
+    g->setCursor(right - tw, y);
+    g->print(buf);
+    return tw;
+#else
+    (void)g;
+    (void)right;
+    (void)y;
+    return 0;
+#endif
 }
 
 uint16_t linkColor()
@@ -1325,6 +1364,86 @@ const EnumOpt kScreenOpts[] = {{"15 s", 15}, {"30 s", 30}, {"1 min", 60}, {"5 mi
 // rest are single-criterion. Unread stays pinned on top in every mode.
 const EnumOpt kSortOpts[] = {{"Smart", 0}, {"Last heard", 1}, {"Name", 2}, {"Hops", 3}};
 constexpr int kSortCount = (int)(sizeof(kSortOpts) / sizeof(kSortOpts[0]));
+// Node-list filter (AND'd with the type-to-search query). Online = heard in the
+// last 2 h, matching the engine's getNumOnlineMeshNodes() window.
+const EnumOpt kFilterOpts[] = {{"All", 0}, {"Online", 1}, {"LoRa", 2},
+                               {"MQTT", 3}, {"Favourites", 4}, {"Unread", 5}};
+constexpr int kFilterCount = (int)(sizeof(kFilterOpts) / sizeof(kFilterOpts[0]));
+constexpr uint32_t kOnlineSecs = 2 * 60 * 60;
+
+bool nodeOnline(const meshtastic_NodeInfoLite *n)
+{
+    return n && n->last_heard && sinceLastSeen(n) < kOnlineSecs;
+}
+
+bool nodePassesFilter(const meshtastic_NodeInfoLite *n)
+{
+    if (!n)
+        return false;
+    switch (g_nodeFilter) {
+    case 1:
+        return nodeOnline(n);
+    case 2:
+        return !nodeInfoLiteViaMqtt(n);
+    case 3:
+        return nodeInfoLiteViaMqtt(n);
+    case 4:
+        return isFav(n);
+    case 5:
+        return hasUnreadFrom(n->num);
+    default:
+        return true;
+    }
+}
+
+bool companionPassesFilter(const CompNode &c)
+{
+    switch (g_nodeFilter) {
+    case 1: { // Online — CompNode has no via_mqtt; use lastHeard + host clock
+        uint32_t now = getTime(false);
+        if (now < kValidEpoch || !c.lastHeard)
+            return false;
+        return (now - c.lastHeard) < kOnlineSecs;
+    }
+    case 2:
+        return true; // companion mirror has no MQTT bit — treat all as RF
+    case 3:
+        return false;
+    case 4:
+        return false; // favourites aren't synced over the companion link
+    case 5:
+        return hasUnreadFrom(c.num);
+    default:
+        return true;
+    }
+}
+
+bool channelPassesFilter(int chIdx)
+{
+    switch (g_nodeFilter) {
+    case 1:
+    case 2:
+    case 3:
+        return true; // transport filters don't apply to channels
+    case 4:
+        return chanFav(chIdx);
+    case 5:
+        return hasUnreadChannel(chIdx);
+    default:
+        return true;
+    }
+}
+
+const char *filterName()
+{
+    return kFilterOpts[g_nodeFilter < kFilterCount ? g_nodeFilter : 0].name;
+}
+
+void cycleNodeFilter()
+{
+    g_nodeFilter = (uint8_t)((g_nodeFilter + 1) % kFilterCount);
+    saveUiCfg();
+}
 
 // Last percentage read while NOT charging. Shown in place of the live reading
 // whenever USB is in — this board has no fuel gauge, so under charge the
@@ -1342,6 +1461,7 @@ void saveUiCfg()
     int8_t b = (int8_t)g_battRest; // -1 when never sampled off-charge
     f.write((uint8_t *)&b, 1);
     f.write((uint8_t *)&g_sfxMask, 2); // per-SFX enable bits (Settings → Sound)
+    f.write(&g_nodeFilter, 1);         // node-list filter (All / Online / …)
     f.close();
 }
 
@@ -1360,6 +1480,9 @@ void loadUiCfg()
     // Older files lack the mask bytes — keep the all-on default.
     if (f.read((uint8_t *)&mask, 2) == 2)
         g_sfxMask = (uint16_t)(mask & kSfxMaskAll);
+    // Older files lack the filter byte — keep All.
+    if (f.read(&v, 1) == 1 && v < kFilterCount)
+        g_nodeFilter = v;
     f.close();
 }
 const EnumOpt kRoleOpts2[] = {{"Client", 0},      {"Client Mute", 1}, {"Client Hidden", 8},
@@ -2600,9 +2723,10 @@ void AdvUI::initHardware()
     if (g_radioCompanion) {
         // The companion is a terminal to another node: free the RAM the stock BT
         // peripheral would take (no phone connects to us) — SMP pairing on the
-        // central link needs that heap.
+        // central link needs that heap. Peripheral is already parked by
+        // advuiPrepareCompanionBoot(); BLEDevice::init is deferred until the
+        // first scan/connect so a bad stack init can't black-screen the splash.
         config.bluetooth.enabled = false;
-        bleCompanionInit(); // BLE central for the companion link (scan/pair/connect)
     }
     bootMs = millis();
     drawSplash(); // branded splash instead of black while the mesh comes up
@@ -2924,6 +3048,8 @@ int AdvUI::buildNodeList(uint16_t *out, int max, const char *query)
             const CompNode &c = g_compNodes[i];
             if (c.num == me)
                 continue;
+            if (!companionPassesFilter(c))
+                continue;
             if (query && query[0]) {
                 const char *name = c.longName[0] ? c.longName : c.shortName;
                 if (!ciContains(name[0] ? name : "", query))
@@ -2949,6 +3075,8 @@ int AdvUI::buildNodeList(uint16_t *out, int max, const char *query)
             continue;
         if (node->num == me)
             continue; // don't list ourselves — you don't message yourself
+        if (!nodePassesFilter(node))
+            continue;
         if (query && query[0]) {
             const char *name = nodeName(node);
             if (!ciContains(name[0] ? name : "", query))
@@ -2966,6 +3094,8 @@ int AdvUI::buildChannels(const char *query)
     int count = 0;
     for (int i = 0; i < 8 && count < 8; i++) {
         if (!chanEnabled(i))
+            continue;
+        if (!channelPassesFilter(i))
             continue;
         if (query && query[0]) {
             const char *name = chanName(i);
@@ -3233,13 +3363,16 @@ void AdvUI::drawChats()
     g->print("Chats");
     if (g_radioCompanion)
         drawBtGlyph(g, 40, 2, linkColor()); // companion link state at a glance
+    // Right edge = USB/power end: battery, then GPS just left of it.
     int bw = drawBattery(g, 238, 3);
+    int gw = drawGpsStatus(g, 238 - bw - 4, 3);
+    int right = 238 - bw - (gw ? gw + 4 : 0) - 6;
     int uc = unreadCount();
     if (uc > 0) {
         char ub[12];
         snprintf(ub, sizeof(ub), "%d new", uc);
         int tw = g->textWidth(ub);
-        int px = 238 - bw - 8 - (tw + 6);
+        int px = right - (tw + 6);
         g->fillRoundRect(px, 2, tw + 6, 10, 2, 0xF800);
         g->setTextColor(0xFFFF);
         g->setCursor(px + 3, 3);
@@ -3406,19 +3539,31 @@ void AdvUI::drawNodeList()
     g->setCursor(4, 3);
     // "+" only in the fallback mode, when even the warm tier is pinned at its
     // capacity — the ledger's 24 h number is exact and needs no marker.
+    char cntBuf[24];
     if (day)
-        g->printf("%u nodes/24h", (unsigned)total);
+        snprintf(cntBuf, sizeof(cntBuf), "%u nodes/24h", (unsigned)total);
     else
-        g->printf("%u%s nodes", (unsigned)total, total >= cap ? "+" : "");
+        snprintf(cntBuf, sizeof(cntBuf), "%u%s nodes", (unsigned)total, total >= cap ? "+" : "");
+    g->print(cntBuf);
 
+    // Active filter name sits next to the count (left side).
+    if (g_nodeFilter) {
+        g->setTextColor(0xFFE0); // yellow — filter is an active constraint
+        g->setCursor(4 + g->textWidth(cntBuf) + 6, 3);
+        g->print(filterName());
+    }
+
+    // Right edge = USB/power end: battery, then GPS just left of it, then unread.
     int bw = drawBattery(g, 238, 3);
+    int gw = drawGpsStatus(g, 238 - bw - 4, 3);
+    int right = 238 - bw - (gw ? gw + 4 : 0) - 6;
 
     int uc = unreadCount();
     if (uc > 0) {
         char ub[12];
         snprintf(ub, sizeof(ub), "%d new", uc);
         int tw = g->textWidth(ub);
-        int px = 238 - bw - 8 - (tw + 6);
+        int px = right - (tw + 6);
         g->fillRoundRect(px, 2, tw + 6, 10, 2, 0xF800); // red unread badge
         g->setTextColor(0xFFFF);
         g->setCursor(px + 3, 3);
@@ -3454,7 +3599,7 @@ void AdvUI::drawNodeList()
         y += rowH;
     }
 
-    drawFooter(g, "</>fav  ENTER open  type find  ESC/Tab chats");
+    drawFooter(g, "Del filter  </>fav  ENTER  type  ESC");
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -3485,6 +3630,12 @@ void AdvUI::drawPicker()
     g->setTextColor(0xFFE0); // yellow
     g->setCursor(4, 3);
     g->printf("> %s_", query);
+    if (g_nodeFilter) {
+        const char *fn = filterName();
+        g->setTextColor(0x07FF);
+        g->setCursor(238 - (int)strlen(fn) * 6, 3);
+        g->print(fn);
+    }
     g->drawFastHLine(0, 13, 240, 0x39C7);
 
     uint32_t me = myNodeNum();
@@ -5997,6 +6148,13 @@ void AdvUI::handleKey(char ch)
             scrollTop = 0;
             return;
         }
+        if (bksp) { // Del cycles All → Online → LoRa → MQTT → Favourites → Unread
+            cycleNodeFilter();
+            sel = 0;
+            scrollTop = 0;
+            playSfx(SFX_NAV);
+            return;
+        }
         if (up) {
             if (sel > 0)
                 sel--;
@@ -6062,8 +6220,13 @@ void AdvUI::handleKey(char ch)
         return;
     }
     if (bksp) {
-        if (queryLen)
+        if (queryLen) {
             query[--queryLen] = 0;
+        } else {
+            // Empty search bar: Del cycles the same node filter as MODE_NODES.
+            cycleNodeFilter();
+            playSfx(SFX_NAV);
+        }
         sel = 0;
         scrollTop = 0;
         return;
