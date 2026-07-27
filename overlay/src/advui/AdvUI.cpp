@@ -325,9 +325,27 @@ uint8_t g_nodeSort = 0;
 const char *kUiCfgPath = "/advui_ui.bin";
 int32_t g_screenOffSec = 300; // screen auto-off timeout; 0 = never
 
-// Transliterated Cyrillic input layer (Fn+L); persisted with the messages so the
-// chosen layout survives a reboot.
-bool g_ruMode = false;
+enum InputMode : uint8_t {
+    INPUT_EN = 0,
+    INPUT_RU = 1,
+    INPUT_PY = 2,
+    INPUT_SP = 3,
+};
+
+// Input layer mode (Fn+L cycles EN -> RU -> PY -> SP), persisted with messages.
+InputMode g_inputMode = INPUT_EN;
+inline bool inputIsRu() { return g_inputMode == INPUT_RU; }
+inline bool inputIsZh() { return g_inputMode == INPUT_PY || g_inputMode == INPUT_SP; }
+const char *inputModeTag()
+{
+    switch (g_inputMode) {
+    case INPUT_RU: return "RU";
+    case INPUT_PY: return "PY";
+    case INPUT_SP: return "SP";
+    default: return "EN";
+    }
+}
+void cycleInputMode() { g_inputMode = (InputMode)(((uint8_t)g_inputMode + 1) % 4); }
 
 // --- Radio mode (onboard / BLE companion), its own tiny file -------------------
 constexpr uint32_t kRadioMagic = 0x41565231; // "AVR1"
@@ -595,13 +613,13 @@ void saveMsgs()
     // future build keeps loading old saves (and vice-versa).
     uint32_t magic = kMsgMagic;
     int32_t cnt = g_msgCount;
-    uint8_t ru = g_ruMode ? 1 : 0, rc = (uint8_t)g_reactCount;
+    uint8_t inMode = (uint8_t)g_inputMode, rc = (uint8_t)g_reactCount;
     f.write((const uint8_t *)&magic, sizeof(magic));
     f.write((const uint8_t *)&cnt, sizeof(cnt));
     f.write((const uint8_t *)&g_favChannels, sizeof(g_favChannels));
     f.write((const uint8_t *)&g_utcOffsetMin, sizeof(g_utcOffsetMin));
     f.write((const uint8_t *)&g_screenOffSec, sizeof(g_screenOffSec));
-    f.write(&ru, 1);
+    f.write(&inMode, 1);
     f.write(&rc, 1);
     for (int i = 0; i < g_msgCount; i++) {
         f.write((const uint8_t *)&g_msgs[i], sizeof(Msg));
@@ -620,13 +638,13 @@ void saveMsgs()
 static bool loadMsgsV4(File &f, bool v3)
 {
     int32_t cnt = 0, off = 0, so = 0;
-    uint8_t ru = 0, rc = 0;
+    uint8_t inMode = 0, rc = 0;
     if (f.read((uint8_t *)&cnt, 4) != 4 || cnt < 0)
         return false;
     f.read((uint8_t *)&g_favChannels, sizeof(g_favChannels));
     f.read((uint8_t *)&off, 4);
     f.read((uint8_t *)&so, 4);
-    f.read(&ru, 1);
+    f.read(&inMode, 1);
     f.read(&rc, 1);
 
     // Same count-based format either way; a V3 file just holds the smaller
@@ -671,7 +689,10 @@ static bool loadMsgsV4(File &f, bool v3)
     g_reactNext = got % kMaxReacts;
 
     g_utcOffsetMin = off;
-    g_ruMode = ru != 0;
+    if (inMode <= INPUT_SP)
+        g_inputMode = (InputMode)inMode;
+    else
+        g_inputMode = inMode ? INPUT_RU : INPUT_EN; // backward safety for legacy booleans
     if (so == 0 || (so >= 15 && so <= 3600))
         g_screenOffSec = so;
     return true;
@@ -1774,11 +1795,28 @@ uint16_t translitCase(uint16_t cp, bool upper)
     if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;
     return cp;
 }
-void appendCp(char *buf, uint8_t &len, size_t cap, uint16_t cp)
+void appendCp(char *buf, uint8_t &len, size_t cap, uint32_t cp)
 {
-    if ((size_t)len + 2 >= cap) return;
-    buf[len++] = 0xC0 | (cp >> 6);
-    buf[len++] = 0x80 | (cp & 0x3F);
+    uint8_t out[4];
+    int n = 0;
+    if (cp < 0x80) {
+        out[n++] = (uint8_t)cp;
+    } else if (cp < 0x800) {
+        out[n++] = 0xC0 | (cp >> 6);
+        out[n++] = 0x80 | (cp & 0x3F);
+    } else if (cp < 0x10000) {
+        out[n++] = 0xE0 | (cp >> 12);
+        out[n++] = 0x80 | ((cp >> 6) & 0x3F);
+        out[n++] = 0x80 | (cp & 0x3F);
+    } else {
+        out[n++] = 0xF0 | (cp >> 18);
+        out[n++] = 0x80 | ((cp >> 12) & 0x3F);
+        out[n++] = 0x80 | ((cp >> 6) & 0x3F);
+        out[n++] = 0x80 | (cp & 0x3F);
+    }
+    if ((size_t)len + (size_t)n >= cap) return;
+    for (int i = 0; i < n; i++)
+        buf[len++] = (char)out[i];
     buf[len] = 0;
 }
 // Feeds one typed key through the translit layer; may morph the previous letter.
@@ -1824,6 +1862,336 @@ void translitFeed(char *buf, uint8_t &len, size_t cap, char raw, char &pending)
         buf[len++] = raw; // digits / punctuation pass through literally
         buf[len] = 0;
         pending = 0;
+    }
+}
+
+struct ImeEntry {
+    const char *key;
+    const char *cand[6];
+};
+
+constexpr int kImeRawCap = 24;
+constexpr int kImeMaxCand = 6;
+char g_imeRaw[kImeRawCap] = {0};       // typed latin sequence (pinyin or shuangpin code)
+char g_imeResolved[kImeRawCap] = {0};  // shuangpin -> pinyin decode (empty for full pinyin)
+const char *g_imeCand[kImeMaxCand] = {nullptr};
+uint8_t g_imeCandCount = 0;
+uint8_t g_imeSel = 0;
+
+const ImeEntry kImeLexicon[] = {
+    {"ni", {"你", "呢", "尼", "泥", "拟", nullptr}},
+    {"hao", {"好", "号", "浩", "毫", "豪", nullptr}},
+    {"ma", {"吗", "妈", "马", "嘛", "麻", nullptr}},
+    {"wo", {"我", "握", "窝", "卧", nullptr, nullptr}},
+    {"men", {"们", "门", "闷", nullptr, nullptr, nullptr}},
+    {"de", {"的", "得", "德", nullptr, nullptr, nullptr}},
+    {"le", {"了", "乐", "勒", nullptr, nullptr, nullptr}},
+    {"bu", {"不", "步", "布", "部", nullptr, nullptr}},
+    {"shi", {"是", "时", "事", "市", "试", nullptr}},
+    {"zai", {"在", "再", "载", "灾", nullptr, nullptr}},
+    {"you", {"有", "又", "友", "右", "由", nullptr}},
+    {"ren", {"人", "认", "仁", "忍", nullptr, nullptr}},
+    {"ta", {"他", "她", "它", "塔", nullptr, nullptr}},
+    {"zhong", {"中", "钟", "种", "重", nullptr, nullptr}},
+    {"guo", {"国", "过", "果", "锅", nullptr, nullptr}},
+    {"zhongguo", {"中国", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"wen", {"文", "问", "闻", "稳", nullptr, nullptr}},
+    {"hua", {"话", "华", "化", "花", nullptr, nullptr}},
+    {"zhongwen", {"中文", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"pin", {"拼", "频", "品", "贫", nullptr, nullptr}},
+    {"yin", {"音", "因", "银", "引", nullptr, nullptr}},
+    {"shuang", {"双", "爽", "霜", nullptr, nullptr, nullptr}},
+    {"shu", {"输", "书", "数", "属", nullptr, nullptr}},
+    {"ru", {"入", "如", "乳", "儒", nullptr, nullptr}},
+    {"fa", {"法", "发", "罚", "乏", nullptr, nullptr}},
+    {"jie", {"接", "解", "节", "界", "街", nullptr}},
+    {"rufa", {"入法", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"ceshi", {"测试", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"xin", {"新", "心", "信", "欣", nullptr, nullptr}},
+    {"xi", {"系", "西", "喜", "细", nullptr, nullptr}},
+    {"tong", {"同", "通", "统", "铜", nullptr, nullptr}},
+    {"xitong", {"系统", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"xiao", {"小", "笑", "晓", "校", nullptr, nullptr}},
+    {"he", {"和", "合", "河", "何", "喝", nullptr}},
+    {"xiaohe", {"小鹤", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"zi", {"字", "自", "子", "资", nullptr, nullptr}},
+    {"ran", {"然", "燃", "染", nullptr, nullptr, nullptr}},
+    {"ziran", {"自然", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"wang", {"网", "王", "往", "望", nullptr, nullptr}},
+    {"luo", {"络", "罗", "落", "洛", nullptr, nullptr}},
+    {"wangluo", {"网络", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"meshtastic", {"Meshtastic", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"nihao", {"你好", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"zaijian", {"再见", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"xiexie", {"谢谢", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"dui", {"对", "队", "堆", "兑", nullptr, nullptr}},
+    {"cuo", {"错", "措", "挫", nullptr, nullptr, nullptr}},
+    {"duibuqi", {"对不起", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"qing", {"请", "情", "青", "晴", nullptr, nullptr}},
+    {"qingwen", {"请问", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"jin", {"进", "近", "今", "金", nullptr, nullptr}},
+    {"tian", {"天", "田", "填", "甜", nullptr, nullptr}},
+    {"jintian", {"今天", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"ming", {"明", "名", "鸣", "命", nullptr, nullptr}},
+    {"tianqi", {"天气", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"xing", {"行", "性", "型", "星", "兴", nullptr}},
+    {"xingming", {"姓名", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"she", {"设", "社", "射", "舍", nullptr, nullptr}},
+    {"zhi", {"置", "之", "知", "只", "支", nullptr}},
+    {"shezhi", {"设置", nullptr, nullptr, nullptr, nullptr, nullptr}},
+};
+
+const char *spInitial(char c)
+{
+    switch (c) {
+    case 'o': return "";   // zero initial
+    case 'v': return "zh";
+    case 'i': return "ch";
+    case 'u': return "sh";
+    case 'b': return "b";
+    case 'p': return "p";
+    case 'm': return "m";
+    case 'f': return "f";
+    case 'd': return "d";
+    case 't': return "t";
+    case 'n': return "n";
+    case 'l': return "l";
+    case 'g': return "g";
+    case 'k': return "k";
+    case 'h': return "h";
+    case 'j': return "j";
+    case 'q': return "q";
+    case 'x': return "x";
+    case 'r': return "r";
+    case 'z': return "z";
+    case 'c': return "c";
+    case 's': return "s";
+    case 'y': return "y";
+    case 'w': return "w";
+    default: return nullptr;
+    }
+}
+
+const char *spFinal(char c)
+{
+    switch (c) {
+    case 'a': return "a";
+    case 'b': return "in";
+    case 'c': return "ao";
+    case 'd': return "ai";
+    case 'e': return "e";
+    case 'f': return "en";
+    case 'g': return "eng";
+    case 'h': return "ang";
+    case 'i': return "i";
+    case 'j': return "an";
+    case 'k': return "ing";
+    case 'l': return "iang";
+    case 'm': return "ian";
+    case 'n': return "iao";
+    case 'o': return "uo";
+    case 'p': return "ie";
+    case 'q': return "iu";
+    case 'r': return "uan";
+    case 's': return "ong";
+    case 't': return "ue";
+    case 'u': return "u";
+    case 'v': return "ui";
+    case 'w': return "ei";
+    case 'x': return "ia";
+    case 'y': return "un";
+    case 'z': return "ou";
+    default: return nullptr;
+    }
+}
+
+bool decodeShuangpinPair(char a, char b, char *out, size_t cap)
+{
+    const char *ini = spInitial(a);
+    const char *fin = spFinal(b);
+    if (!ini || !fin)
+        return false;
+    snprintf(out, cap, "%s%s", ini, fin);
+    return true;
+}
+
+bool decodeShuangpin(const char *raw, char *out, size_t cap)
+{
+    size_t len = strlen(raw);
+    if (len < 2 || (len & 1))
+        return false;
+    out[0] = 0;
+    for (size_t i = 0; i < len; i += 2) {
+        char syl[16];
+        if (!decodeShuangpinPair(raw[i], raw[i + 1], syl, sizeof(syl)))
+            return false;
+        size_t used = strlen(out), add = strlen(syl);
+        if (used + add + 1 > cap)
+            return false;
+        memcpy(out + used, syl, add + 1);
+    }
+    return true;
+}
+
+const ImeEntry *imeFind(const char *key)
+{
+    for (size_t i = 0; i < sizeof(kImeLexicon) / sizeof(kImeLexicon[0]); i++)
+        if (strcmp(kImeLexicon[i].key, key) == 0)
+            return &kImeLexicon[i];
+    return nullptr;
+}
+
+void imeReset()
+{
+    g_imeRaw[0] = 0;
+    g_imeResolved[0] = 0;
+    g_imeCandCount = 0;
+    g_imeSel = 0;
+}
+
+bool imeHasRaw()
+{
+    return g_imeRaw[0] != 0;
+}
+
+void imeRefresh()
+{
+    g_imeCandCount = 0;
+    g_imeSel = 0;
+    g_imeResolved[0] = 0;
+    if (!imeHasRaw())
+        return;
+
+    char key[kImeRawCap];
+    snprintf(key, sizeof(key), "%s", g_imeRaw);
+    if (g_inputMode == INPUT_SP && decodeShuangpin(g_imeRaw, g_imeResolved, sizeof(g_imeResolved)))
+        snprintf(key, sizeof(key), "%s", g_imeResolved);
+
+    const ImeEntry *hit = imeFind(key);
+    if (!hit && g_inputMode == INPUT_SP)
+        hit = imeFind(g_imeRaw); // allow direct full pinyin even in SP mode
+    if (!hit)
+        return;
+
+    for (int i = 0; i < kImeMaxCand && hit->cand[i]; i++)
+        g_imeCand[g_imeCandCount++] = hit->cand[i];
+}
+
+bool inputAsciiLetter(char c)
+{
+    c = lowerc(c);
+    return c >= 'a' && c <= 'z';
+}
+
+bool imeCanFeed(char c)
+{
+    return inputAsciiLetter(c) || (g_inputMode == INPUT_PY && c == '\'');
+}
+
+bool appendTextWithLimit(char *buf, uint8_t &len, size_t cap, const char *text, size_t limit = 0)
+{
+    size_t maxBytes = (limit > 0 && limit < cap) ? limit : (cap - 1);
+    size_t n = strlen(text);
+    if ((size_t)len + n > maxBytes)
+        return false;
+    memcpy(buf + len, text, n + 1);
+    len += n;
+    return true;
+}
+
+void imeFeed(char c)
+{
+    if (!imeCanFeed(c))
+        return;
+    if ((int)strlen(g_imeRaw) + 1 >= kImeRawCap)
+        return;
+    size_t at = strlen(g_imeRaw);
+    g_imeRaw[at] = lowerc(c);
+    g_imeRaw[at + 1] = 0;
+    imeRefresh();
+}
+
+bool imeBackspace()
+{
+    size_t n = strlen(g_imeRaw);
+    if (!n)
+        return false;
+    g_imeRaw[n - 1] = 0;
+    imeRefresh();
+    return true;
+}
+
+bool imeCommit(char *buf, uint8_t &len, size_t cap, size_t limit = 0)
+{
+    if (!imeHasRaw())
+        return false;
+    const char *out = nullptr;
+    if (g_imeCandCount)
+        out = g_imeCand[g_imeSel < g_imeCandCount ? g_imeSel : 0];
+    else if (g_inputMode == INPUT_SP && g_imeResolved[0])
+        out = g_imeResolved; // no hit: commit decoded full-pinyin text
+    else
+        out = g_imeRaw; // fallback: keep what was typed
+
+    bool ok = appendTextWithLimit(buf, len, cap, out, limit);
+    if (ok)
+        imeReset();
+    return ok;
+}
+
+bool imePickDigit(uint8_t d, char *buf, uint8_t &len, size_t cap, size_t limit = 0)
+{
+    if (d >= g_imeCandCount)
+        return false;
+    g_imeSel = d;
+    return imeCommit(buf, len, cap, limit);
+}
+
+void imeMove(int delta)
+{
+    if (!g_imeCandCount)
+        return;
+    int next = (int)g_imeSel + delta;
+    while (next < 0)
+        next += g_imeCandCount;
+    g_imeSel = (uint8_t)(next % g_imeCandCount);
+}
+
+void imePreview(char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!imeHasRaw())
+        return;
+    snprintf(out, cap, "%s", g_imeRaw);
+    if (g_inputMode == INPUT_SP && g_imeResolved[0] && strcmp(g_imeRaw, g_imeResolved) != 0) {
+        size_t used = strlen(out);
+        if (used + 1 < cap)
+            snprintf(out + used, cap - used, "=%s", g_imeResolved);
+    }
+    if (!g_imeCandCount) {
+        size_t used = strlen(out);
+        if (used + 1 < cap)
+            snprintf(out + used, cap - used, ":?");
+        return;
+    }
+    size_t used = strlen(out);
+    if (used + 1 < cap)
+        snprintf(out + used, cap - used, ":");
+    int show = g_imeCandCount < 3 ? g_imeCandCount : 3;
+    for (int i = 0; i < show; i++) {
+        used = strlen(out);
+        if (used + 1 < cap)
+            snprintf(out + used, cap - used, "%s%s%s", i ? "/" : "", i == g_imeSel ? "[" : "", g_imeCand[i]);
+        if (i == g_imeSel) {
+            used = strlen(out);
+            if (used + 1 < cap)
+                snprintf(out + used, cap - used, "]");
+        }
+    }
+    if (g_imeCandCount > 3) {
+        used = strlen(out);
+        if (used + 1 < cap)
+            snprintf(out + used, cap - used, "...");
     }
 }
 
@@ -3516,21 +3884,27 @@ void AdvUI::drawNode()
         g->drawFastHLine(0, 114, 240, 0x39C7);
         g->setFont(&cyrFont);
         g->setTextSize(1);
-        char cbuf[210];
-        snprintf(cbuf, sizeof(cbuf), "%s_", msgBuf);
+        char cbuf[260];
+        if (inputIsZh() && imeHasRaw()) {
+            char preview[96];
+            imePreview(preview, sizeof(preview));
+            snprintf(cbuf, sizeof(cbuf), "%s{%s}_", msgBuf, preview);
+        } else {
+            snprintf(cbuf, sizeof(cbuf), "%s_", msgBuf);
+        }
         const char *shown = cbuf; // drop leading tokens so the cursor stays visible
-        while (lineWidthEmotes(g, shown) > 212) { // leave room for the RU/EN badge
+        while (lineWidthEmotes(g, shown) > 212) { // leave room for the input-mode badge
             const graphics::Emote *em = nullptr;
             int el = emoteMatch(shown, &em);
             shown += el > 0 ? el : utf8Len((unsigned char)*shown);
         }
         printLineEmotes(g, 4, 118, shown, 0xFFE0); // yellow, emoji inline
-        g->fillRect(216, 116, 24, 13, 0x0000); // input-mode badge (Fn+L toggles)
+        g->fillRect(216, 116, 24, 13, 0x0000); // input-mode badge (Fn+L cycles EN/RU/PY/SP)
         g->setFont(&lgfx::fonts::Font0);
         g->setTextSize(1);
-        g->setTextColor(g_ruMode ? 0x07FF : 0x630C);
+        g->setTextColor((g_inputMode == INPUT_EN) ? 0x630C : 0x07FF);
         g->setCursor(220, 119);
-        g->print(g_ruMode ? "RU" : "EN");
+        g->print(inputModeTag());
     } else {
         if (reactStrip) { // quick-reaction strip over the bottom of the feed
             const int sy = 88;
@@ -4558,8 +4932,9 @@ void AdvUI::runDemoDump()
 
     // --- Usage-scenario frames (a01..) for the animated hero: pick the chat,
     // type, send, get the delivery check, receive the reply, scroll the history.
-    bool bRu = g_ruMode;
-    g_ruMode = false;
+    InputMode bInput = g_inputMode;
+    g_inputMode = INPUT_EN;
+    imeReset();
     g_msgCount = 0;
     g_reactCount = 0;
     g_reactNext = 0;
@@ -4617,7 +4992,8 @@ void AdvUI::runDemoDump()
     chatScroll = 0;
     drawNode();
     screenshot("a13"); // back at the newest message
-    g_ruMode = bRu;
+    g_inputMode = bInput;
+    imeReset();
 
     Serial.println("@@DONE");
     Serial.flush();
@@ -4845,9 +5221,10 @@ void AdvUI::handleKey(char ch)
         return;
     }
 
-    if (c == AdvKeyboard::kLang) { // Fn+L: toggle transliterated Cyrillic input
-        g_ruMode = !g_ruMode;
+    if (c == AdvKeyboard::kLang) { // Fn+L: cycle EN/RU/PY/SP input modes
+        cycleInputMode();
         pendingLat = 0;
+        imeReset();
         g_msgsDirty = true; // the layout choice is persisted with the message file
         return;
     }
@@ -4858,23 +5235,49 @@ void AdvUI::handleKey(char ch)
             maxLen = sizeof(nameBuf) - 1;
         bool numeric = (editTarget == 2 || editTarget == 4); // frequency: digits + '.'; clock: digits + ':'
         if (esc) {
+            imeReset();
+            pendingLat = 0;
             mode = nameReturn;
         } else if (enter) {
+            if (inputIsZh() && imeHasRaw())
+                imeCommit(nameBuf, nameLen, sizeof(nameBuf), maxLen);
             // A blank channel name is legitimate (it means "the preset default"), so the
             // channel editor applies even when emptied; the other editors need text.
             bool rebooting = (nameLen || editTarget == 3) && applyName();
+            imeReset();
+            pendingLat = 0;
             if (!rebooting)
                 mode = nameReturn;
         } else if (bksp) {
             pendingLat = 0;
-            if (nameLen) {
+            if (inputIsZh() && imeBackspace()) {
+                // remove latin preedit first; committed UTF-8 text stays untouched
+            } else if (nameLen) {
                 while (nameLen > 0 && ((unsigned char)nameBuf[nameLen - 1] & 0xC0) == 0x80)
                     nameBuf[--nameLen] = 0; // whole UTF-8 char (Cyrillic is 2 bytes)
                 if (nameLen)
                     nameBuf[--nameLen] = 0;
             }
-        } else if (g_ruMode && !numeric && editTarget < 20 && printable && nameLen + 2 < sizeof(nameBuf)) {
+        } else if (inputIsRu() && !numeric && editTarget < 20 && printable && nameLen + 2 < sizeof(nameBuf)) {
             translitFeed(nameBuf, nameLen, sizeof(nameBuf), c, pendingLat); // WiFi/MQTT fields stay Latin
+        } else if (inputIsZh() && !numeric && editTarget < 20 && printable) {
+            if (imeCanFeed((char)c)) {
+                imeFeed((char)c);
+            } else if (c >= '1' && c <= '6' && imeHasRaw()) {
+                imePickDigit((uint8_t)(c - '1'), nameBuf, nameLen, sizeof(nameBuf), maxLen);
+            } else if (c == ' ') {
+                if (!imeCommit(nameBuf, nameLen, sizeof(nameBuf), maxLen) && nameLen < maxLen) {
+                    nameBuf[nameLen++] = ' ';
+                    nameBuf[nameLen] = 0;
+                }
+            } else if (!numeric) {
+                if (imeHasRaw())
+                    imeCommit(nameBuf, nameLen, sizeof(nameBuf), maxLen);
+                if (nameLen < maxLen) {
+                    nameBuf[nameLen++] = c;
+                    nameBuf[nameLen] = 0;
+                }
+            }
         } else if (printable && nameLen < maxLen &&
                    (!numeric || (c >= '0' && c <= '9') || c == (editTarget == 4 ? ':' : '.'))) {
             nameBuf[nameLen++] = c;
@@ -5142,6 +5545,7 @@ void AdvUI::handleKey(char ch)
                     msgBuf[0] = 0;
                     msgLen = 0;
                     pendingLat = 0;
+                    imeReset();
                     chatScroll = 0;
                     mode = MODE_COMPOSE;
                 } else { // RIGHT flow: quick-reaction strip
@@ -5212,6 +5616,7 @@ void AdvUI::handleKey(char ch)
         } else if (tab) {
             msgLen = 0; // start a fresh reply built from the picked emoji
             msgBuf[0] = 0;
+            imeReset();
             chatScroll = 0;
             emojiReturn = MODE_NODE;
             emojiSel = 0;
@@ -5221,8 +5626,17 @@ void AdvUI::handleKey(char ch)
             msgBuf[0] = 0;  // start composing a reply to this node
             msgLen = 0;
             pendingLat = 0;
-            if (g_ruMode)
+            imeReset();
+            if (inputIsRu())
                 translitFeed(msgBuf, msgLen, sizeof(msgBuf), c, pendingLat);
+            else if (inputIsZh()) {
+                if (imeCanFeed((char)c))
+                    imeFeed((char)c);
+                else {
+                    msgBuf[msgLen++] = c;
+                    msgBuf[msgLen] = 0;
+                }
+            }
             else {
                 msgBuf[msgLen++] = c;
                 msgBuf[msgLen] = 0;
@@ -5260,14 +5674,34 @@ void AdvUI::handleKey(char ch)
     }
 
     if (mode == MODE_COMPOSE) {
+        if (inputIsZh() && imeHasRaw()) {
+            if ((left || up) && g_imeCandCount) {
+                imeMove(-1);
+                return;
+            }
+            if ((right || down) && g_imeCandCount) {
+                imeMove(+1);
+                return;
+            }
+            if (printable && c >= '1' && c <= '6') {
+                imePickDigit((uint8_t)(c - '1'), msgBuf, msgLen, sizeof(msgBuf));
+                return;
+            }
+        }
         if (esc) {
             pendingReplyId = 0; // cancelling compose drops the quote too
+            pendingLat = 0;
+            imeReset();
             mode = MODE_NODE;
         } else if (tab) {
             emojiReturn = MODE_COMPOSE; // add an emoji into the current message
             emojiSel = 0;
             mode = MODE_EMOJI;
         } else if (enter) {
+            if (inputIsZh() && imeHasRaw()) {
+                imeCommit(msgBuf, msgLen, sizeof(msgBuf));
+                return;
+            }
             if (msgLen) {
                 if (selectedChannel >= 0)
                     sendChannel(selectedChannel, msgBuf, pendingReplyId);
@@ -5278,16 +5712,37 @@ void AdvUI::handleKey(char ch)
             msgLen = 0;
             msgBuf[0] = 0;
             pendingLat = 0;
+            imeReset();
             chatScroll = 0; // show the just-sent message at the bottom
             mode = MODE_NODE;
         } else if (bksp) {
             pendingLat = 0;
-            while (msgLen > 0 && ((unsigned char)msgBuf[msgLen - 1] & 0xC0) == 0x80)
-                msgBuf[--msgLen] = 0; // drop UTF-8 continuation bytes, then the lead byte
-            if (msgLen)
-                msgBuf[--msgLen] = 0;
-        } else if (g_ruMode && printable && msgLen + 2 < sizeof(msgBuf)) {
+            if (!(inputIsZh() && imeBackspace())) {
+                while (msgLen > 0 && ((unsigned char)msgBuf[msgLen - 1] & 0xC0) == 0x80)
+                    msgBuf[--msgLen] = 0; // drop UTF-8 continuation bytes, then the lead byte
+                if (msgLen)
+                    msgBuf[--msgLen] = 0;
+            }
+        } else if (inputIsRu() && printable && msgLen + 2 < sizeof(msgBuf)) {
             translitFeed(msgBuf, msgLen, sizeof(msgBuf), c, pendingLat);
+        } else if (inputIsZh() && printable) {
+            if (imeCanFeed((char)c)) {
+                imeFeed((char)c);
+            } else if (c == ' ') {
+                if (!imeCommit(msgBuf, msgLen, sizeof(msgBuf)) && msgLen < sizeof(msgBuf) - 1) {
+                    msgBuf[msgLen++] = ' ';
+                    msgBuf[msgLen] = 0;
+                }
+            } else if (c >= '1' && c <= '6' && imeHasRaw()) {
+                imePickDigit((uint8_t)(c - '1'), msgBuf, msgLen, sizeof(msgBuf));
+            } else {
+                if (imeHasRaw())
+                    imeCommit(msgBuf, msgLen, sizeof(msgBuf));
+                if (msgLen < sizeof(msgBuf) - 1) {
+                    msgBuf[msgLen++] = c;
+                    msgBuf[msgLen] = 0;
+                }
+            }
         } else if (printable && msgLen < sizeof(msgBuf) - 1) {
             msgBuf[msgLen++] = c;
             msgBuf[msgLen] = 0;

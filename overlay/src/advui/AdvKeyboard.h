@@ -15,7 +15,7 @@ class AdvKeyboard : public TCA8418KeyboardBase
   public:
     // Emitted when ESC is held past the long-press threshold (short ESC stays "back").
     static constexpr uint8_t kLongEsc = 0x1c;
-    // Emitted by Fn+L: toggles the transliterated Cyrillic input layer (RU/EN).
+    // Emitted by Fn+L: cycles input modes (EN/RU/PY/SP).
     static constexpr uint8_t kLang = 0x0e;
 
     AdvKeyboard();
