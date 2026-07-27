@@ -45,6 +45,7 @@ class AdvUI : public concurrency::OSThread
         MODE_REBOOT,
         MODE_EMOJI,
         MODE_NETPAGE, // WiFi / MQTT sub-settings page
+        MODE_SNDPAGE, // per-SFX on/off toggles
         MODE_BLESCAN, // companion: find a Meshtastic node over BLE
         MODE_BLEPIN,  // companion: enter the pairing PIN shown on the node
         MODE_BLELINK, // companion: link status (connecting/pairing/connected)
@@ -72,6 +73,7 @@ class AdvUI : public concurrency::OSThread
     void drawReboot();
     void drawEmoji();
     void drawNetPage();        // WiFi / MQTT sub-settings
+    void drawSoundPage();      // per-SFX on/off toggles
     void drawBleScan();        // companion: node scan list
     void drawBlePin();         // companion: pairing-PIN entry
     void drawBleLink();        // companion: link status
@@ -172,6 +174,8 @@ class AdvUI : public concurrency::OSThread
     int netSel = 0;           // cursor within the net page
     int netScroll = 0;        // first visible net-page row
     bool netDirty = false;    // net config changed -> save + reboot on exit
+    int sndSel = 0;           // cursor within the Sound page
+    int sndScroll = 0;        // first visible Sound-page row
     int pickTarget = 0;       // MODE_PICKLIST: 0 = region, 1 = preset
     int pickSel = 0;          // list-picker cursor
     int pickScroll = 0;       // first visible list-picker row

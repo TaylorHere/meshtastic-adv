@@ -125,17 +125,82 @@ const char *errName(uint8_t e)
         return "fail";
     }
 }
+
+// UI sound effects over the I2S codec (stock ExternalNotification beep is silenced).
+// Distinct short RTTTL phrases; higher priority interrupts lower. Pumped from runOnce.
+enum Sfx : uint8_t {
+    SFX_KEY = 0,  // typing / backspace click
+    SFX_NAV,      // arrows, Tab, favourites
+    SFX_CONFIRM,  // Enter / open / apply
+    SFX_CANCEL,   // Esc / dismiss
+    SFX_SEND,     // outgoing message
+    SFX_MSG,      // ordinary incoming message
+    SFX_FAV,      // favourite incoming message
+    SFX_BOOT,     // boot chime
+    SFX_ERROR     // send failed / destructive confirm
+};
+constexpr int kSfxCount = SFX_ERROR + 1;
+constexpr uint16_t kSfxMaskAll = (uint16_t)((1u << kSfxCount) - 1);
+// Bit i enabled = play Sfx i. Default all on; persisted in /advui_ui.bin.
+uint16_t g_sfxMask = kSfxMaskAll;
+const char *const kSfxLabels[kSfxCount] = {"Key click", "Navigate", "Confirm", "Cancel", "Send",
+                                           "Message",   "Favourite", "Boot",    "Error"};
+
+#ifdef HAS_I2S
+// Priority: key/nav < confirm/cancel < send/error < msg < fav < boot.
+// A weaker sound never cuts off a stronger one still playing.
+const uint8_t kSfxPri[] = {1, 1, 2, 2, 3, 4, 5, 6, 3};
+const char kSfxKey[] = "k:d=32,o=6,b=480:c";
+const char kSfxNav[] = "n:d=32,o=5,b=420:e";
+const char kSfxConfirm[] = "c:d=16,o=6,b=260:c,e";
+const char kSfxCancel[] = "x:d=16,o=5,b=260:e,c";
+const char kSfxSend[] = "s:d=16,o=6,b=280:g,b";
+const char kSfxMsg[] = "m:d=16,o=5,b=220:c,e";
+const char kSfxFav[] = "f:d=8,o=6,b=200:g,b,d7";
+const char kSfxBoot[] = "b:d=8,o=5,b=150:c,e,g,c6";
+const char kSfxError[] = "e:d=16,o=4,b=150:a,a";
+const char *const kSfxTone[] = {kSfxKey, kSfxNav, kSfxConfirm, kSfxCancel, kSfxSend,
+                                kSfxMsg, kSfxFav, kSfxBoot, kSfxError};
+
+bool g_sfxPlaying = false;
+uint8_t g_sfxPri = 0;
+
+void playSfx(Sfx s, bool force = false)
+{
+    if (!audioThread || s > SFX_ERROR)
+        return;
+    if (!force && !(g_sfxMask & (1u << s)))
+        return; // disabled in Settings → Sound
+    uint8_t pri = kSfxPri[s];
+    if (g_sfxPlaying) {
+        if (pri < g_sfxPri)
+            return; // let the louder alert finish
+        // Key/nav auto-repeat fires ~12 Hz — skip retriggers so a held arrow
+        // clicks once instead of restarting the codec on every tick.
+        if (pri == g_sfxPri && pri <= 1)
+            return;
+    }
+    audioThread->stop();
+    const char *tone = kSfxTone[s];
+    audioThread->beginRttl(tone, strlen(tone));
+    g_sfxPlaying = true;
+    g_sfxPri = pri;
+}
+#else
+void playSfx(Sfx, bool = false) {}
+#endif
+
 constexpr int kMaxMsgs = 32; // shared across all conversations; DMs are protected by the
                              // channel-first eviction (addMsg), not by size, so this stays small
                              // to keep the heap margin — a connected phone + BLE runs it thin
-constexpr int kNumSettings = 19; // the flat item table: Name..Channel, Role..Rebroadcast, UTC, WiFi, MQTT, Screen, Radio, Font, Clock, GPS, Sort
+constexpr int kNumSettings = 20; // flat items: Name..Sort, Sound
 
-// The Settings menu is two-level: the top lists sections (plus WiFi/MQTT/Radio
+// The Settings menu is two-level: the top lists sections (plus WiFi/MQTT/Radio/Sound
 // as direct entries); a section lists indices into the flat item table.
 const uint8_t kSecNode[] = {0, 1};                    // Name, Short
 const uint8_t kSecLora[] = {2, 3, 4, 5, 6, 7, 8, 9};  // Region..Rebroadcast
 const uint8_t kSecDevice[] = {10, 16, 18, 13, 17, 15}; // UTC, Clock, Sort, Screen, GPS, Font (read-only)
-constexpr int kTopCount = 6;                          // Node, LoRa, WiFi, MQTT, Device, Radio
+constexpr int kTopCount = 7;                          // Node, LoRa, WiFi, MQTT, Device, Radio, Sound
 Msg g_msgs[kMaxMsgs];
 int g_msgCount = 0;         // populated slots (grows to kMaxMsgs)
 bool g_msgsDirty = false;   // ring changed since the last flash save
@@ -238,6 +303,8 @@ void ackMsg(uint32_t reqId, uint8_t status, uint8_t err)
             g_msgs[i].status = status;
             g_msgs[i].err = err;
             g_msgsDirty = true;
+            if (status == MSG_FAILED)
+                playSfx(SFX_ERROR);
             return;
         }
 }
@@ -521,20 +588,6 @@ void loadRadioCfg()
     g_peerAddr[sizeof(g_peerAddr) - 1] = 0;
     g_peerName[sizeof(g_peerName) - 1] = 0;
 }
-
-#ifdef HAS_I2S
-// Our own single-note alert, played over the I2S codec (the stock beep is disabled).
-// One short note; pumped to completion from runOnce, then stopped.
-const char kBeepRtttl[] = "adv:d=16,o=6,b=280:g";
-bool g_beeping = false;
-void startBeep()
-{
-    if (!audioThread || g_beeping)
-        return;
-    audioThread->beginRttl(kBeepRtttl, strlen(kBeepRtttl));
-    g_beeping = true;
-}
-#endif
 
 #ifdef HAS_NEOPIXEL
 // Notification LED (single onboard RGB on NEOPIXEL_DATA). We drive it with the core's
@@ -1288,6 +1341,7 @@ void saveUiCfg()
     f.write(&g_nodeSort, 1);
     int8_t b = (int8_t)g_battRest; // -1 when never sampled off-charge
     f.write((uint8_t *)&b, 1);
+    f.write((uint8_t *)&g_sfxMask, 2); // per-SFX enable bits (Settings → Sound)
     f.close();
 }
 
@@ -1302,6 +1356,10 @@ void loadUiCfg()
     int8_t b = -1;
     if (f.read((uint8_t *)&b, 1) == 1 && b >= 0 && b <= 100)
         g_battRest = b;
+    uint16_t mask = 0;
+    // Older files lack the mask bytes — keep the all-on default.
+    if (f.read((uint8_t *)&mask, 2) == 2)
+        g_sfxMask = (uint16_t)(mask & kSfxMaskAll);
     f.close();
 }
 const EnumOpt kRoleOpts2[] = {{"Client", 0},      {"Client Mute", 1}, {"Client Hidden", 8},
@@ -2516,7 +2574,7 @@ void AdvUI::initHardware()
 
     // Silence the stock ExternalNotificationModule: on this HAS_I2S board its default
     // config beeps the codec on every received message (channel broadcasts included).
-    // We drive our own favourites-only single beep instead (see startBeep()).
+    // We drive our own per-event sounds instead (see playSfx()).
     moduleConfig.external_notification.enabled = false;
 
 #ifdef HAS_NEOPIXEL
@@ -2548,6 +2606,7 @@ void AdvUI::initHardware()
     }
     bootMs = millis();
     drawSplash(); // branded splash instead of black while the mesh comes up
+    playSfx(SFX_BOOT);
 }
 
 // No TCA8418 answered on the keyboard bus: almost certainly this firmware was
@@ -2694,9 +2753,8 @@ void AdvUI::handleFromRadio(const meshtastic_FromRadio &fr)
             flashLed(0, 20, 90);
 #endif
 #ifdef HAS_I2S
-        // Beep only from a favourite (channel broadcast or DM); everyone else stays silent.
-        if (fav)
-            startBeep();
+        // Distinct tones: bright ascending for favourites, softer two-note for everyone else.
+        playSfx(fav ? SFX_FAV : SFX_MSG);
 #endif
     }
 }
@@ -2851,6 +2909,7 @@ void AdvUI::sendReaction(int msgIdx, const char *label)
         return;
     uint32_t me = myNodeNum();
     addReaction(m.id, me, label);
+    playSfx(SFX_SEND);
 }
 
 // Fills out[] with node-DB indices matching query (all if query is null/empty),
@@ -4125,7 +4184,7 @@ void AdvUI::drawSettings()
     const char *labels[kNumSettings] = {"Name", "Short",       "Region", "Preset", "Frequency",
                                         "Channel", "Role",     "Hops",   "Power",  "Rebroadcast",
                                         "UTC",     "WiFi",     "MQTT",   "Screen", "Radio",
-                                        "Font",    "Clock",    "GPS",    "Sort"};
+                                        "Font",    "Clock",    "GPS",    "Sort",   "Sound"};
     char vals[kNumSettings][24];
     if (g_radioCompanion) { // rows 0-5 show (and remote-admin edit) the linked node
         meshtastic_NodeInfoLite *me = g_linkMyNode ? nodeByNum(g_linkMyNode) : nullptr;
@@ -4208,6 +4267,13 @@ void AdvUI::drawSettings()
     }
     strcpy(vals[17], config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? "on" : "off");
     strcpy(vals[18], kSortOpts[g_nodeSort < kSortCount ? g_nodeSort : 0].name);
+    {
+        int on = 0;
+        for (int i = 0; i < kSfxCount; i++)
+            if (g_sfxMask & (1u << i))
+                on++;
+        snprintf(vals[19], sizeof(vals[19]), "%d/%d", on, kSfxCount);
+    }
 
     // What the current level shows: top = sections + direct entries (with a
     // representative value as the preview), sub = the section's flat items.
@@ -4215,13 +4281,13 @@ void AdvUI::drawSettings()
     const char *rowVal[kNumSettings];
     int listCount;
     if (setSection < 0) {
-        static const char *topNames[kTopCount] = {"Node", "LoRa", "WiFi", "MQTT", "Device", "Radio"};
+        static const char *topNames[kTopCount] = {"Node", "LoRa", "WiFi", "MQTT", "Device", "Radio", "Sound"};
         // Sections show a ">" marker, not a value: previewing ONE of many
         // sub-items ("LoRa: MediumFast") read as if that WAS the setting and
         // sent people hunting in the wrong place. Direct entries (WiFi, MQTT,
-        // Radio) are single-valued, so their previews stay.
-        static const uint8_t topPreview[kTopCount] = {0, 0, 11, 12, 0, 14};
-        static const bool topIsSection[kTopCount] = {true, true, false, false, true, false};
+        // Radio, Sound) are single-valued, so their previews stay.
+        static const uint8_t topPreview[kTopCount] = {0, 0, 11, 12, 0, 14, 19};
+        static const bool topIsSection[kTopCount] = {true, true, false, false, true, false, false};
         listCount = kTopCount;
         for (int i = 0; i < kTopCount; i++) {
             rowLabel[i] = topNames[i];
@@ -4423,6 +4489,64 @@ void AdvUI::drawNetPage()
 #endif
 
     drawFooter(g, netDirty ? "ENTER edit   ESC save+reboot" : "ENTER edit   ESC back");
+
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+// Per-SFX on/off toggles (persisted in /advui_ui.bin via g_sfxMask).
+void AdvUI::drawSoundPage()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Sound");
+    {
+        int on = 0;
+        for (int i = 0; i < kSfxCount; i++)
+            if (g_sfxMask & (1u << i))
+                on++;
+        char st[12];
+        snprintf(st, sizeof(st), "%d/%d", on, kSfxCount);
+        g->setTextColor(0x8410);
+        g->setCursor(238 - (int)strlen(st) * 6, 3);
+        g->print(st);
+    }
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+    if (sndSel < sndScroll)
+        sndScroll = sndSel;
+    if (sndSel >= sndScroll + maxRows)
+        sndScroll = sndSel - maxRows + 1;
+    if (sndScroll < 0)
+        sndScroll = 0;
+
+    for (int r = 0; r < maxRows; r++) {
+        int i = sndScroll + r;
+        if (i >= kSfxCount)
+            break;
+        int y = top + r * rowH;
+        if (i == sndSel)
+            g->fillRect(0, y - 1, 240, rowH, 0x2945);
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextSize(1);
+        g->setTextColor(0xFFFF);
+        g->setCursor(6, y + 1);
+        g->print(kSfxLabels[i]);
+
+        bool on = (g_sfxMask & (1u << i)) != 0;
+        const char *v = on ? "on" : "off";
+        g->setTextColor(on ? 0x07E0 : 0x9CD3);
+        g->setCursor(236 - g->textWidth(v), y + 1);
+        g->print(v);
+    }
+
+    drawFooter(g, "ENTER toggle   ESC back");
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -5197,6 +5321,10 @@ void AdvUI::openSetting(int item)
         netScroll = 0;
         netDirty = false;
         mode = MODE_NETPAGE;
+    } else if (item == 19) { // Sound: per-SFX on/off
+        sndSel = 0;
+        sndScroll = 0;
+        mode = MODE_SNDPAGE;
     }
 }
 
@@ -5212,6 +5340,23 @@ void AdvUI::handleKey(char ch)
     bool right = c == 0xb7; // RIGHT -> unfavourite
     bool tab = c == 0x09;   // TAB   -> emoji picker
     bool printable = c >= 0x20 && c < 0x7f;
+
+    // Key feedback first; later actions (send / delete) may override with a louder SFX.
+    // On the Sound page itself stay quiet — Enter's toggle preview is the only cue.
+    if (mode != MODE_SNDPAGE) {
+        if (c == AdvKeyboard::kLongEsc)
+            playSfx(SFX_CONFIRM); // opens Settings
+        else if (c == AdvKeyboard::kLang)
+            playSfx(SFX_NAV);
+        else if (enter)
+            playSfx(SFX_CONFIRM);
+        else if (esc)
+            playSfx(SFX_CANCEL);
+        else if (up || down || left || right || tab)
+            playSfx(SFX_NAV);
+        else
+            playSfx(SFX_KEY); // printable, backspace, anything else
+    }
 
     if (c == AdvKeyboard::kLongEsc) { // long-press ESC opens settings from anywhere
         setSel = 0;
@@ -5329,6 +5474,7 @@ void AdvUI::handleKey(char ch)
                 case 2: openSetting(11); break; // WiFi
                 case 3: openSetting(12); break; // MQTT
                 case 5: openSetting(14); break; // Radio
+                case 6: openSetting(19); break; // Sound
                 }
             } else {
                 openSetting(items[setSel]);
@@ -5367,6 +5513,31 @@ void AdvUI::handleKey(char ch)
                 nameReturn = MODE_NETPAGE;
                 mode = MODE_SETNAME;
             }
+        }
+        return;
+    }
+
+    if (mode == MODE_SNDPAGE) {
+        if (esc) {
+            playSfx(SFX_CANCEL);
+            mode = MODE_SETTINGS;
+        } else if (up) {
+            if (sndSel > 0)
+                sndSel--;
+        } else if (down) {
+            if (sndSel < kSfxCount - 1)
+                sndSel++;
+        } else if (enter) {
+            uint16_t bit = (uint16_t)(1u << sndSel);
+            bool on = !(g_sfxMask & bit);
+            if (on)
+                g_sfxMask |= bit;
+            else
+                g_sfxMask &= (uint16_t)~bit;
+            saveUiCfg();
+            // Preview the tone when enabling (force so a just-enabled bit always plays).
+            if (on)
+                playSfx((Sfx)sndSel, true);
         }
         return;
     }
@@ -5609,6 +5780,7 @@ void AdvUI::handleKey(char ch)
                         m.err = 0;
                         m.rxTime = getTime(false);
                         g_msgsDirty = true;
+                        playSfx(SFX_SEND);
                     }
                     break;
                 }
@@ -5707,6 +5879,7 @@ void AdvUI::handleKey(char ch)
                     sendChannel(selectedChannel, msgBuf, pendingReplyId);
                 else
                     sendMessage(selectedNum, msgBuf, pendingReplyId);
+                playSfx(SFX_SEND);
             }
             pendingReplyId = 0;
             msgLen = 0;
@@ -5764,6 +5937,7 @@ void AdvUI::handleKey(char ch)
                 buildConversations();
                 if (sel >= convCount)
                     sel = convCount ? convCount - 1 : 0;
+                playSfx(SFX_ERROR);
             }
             confirmDel = false;
             return;
@@ -6035,12 +6209,13 @@ int32_t AdvUI::runOnce()
     }
 
 #ifdef HAS_I2S
-    // Advance our alert beep; isPlaying() both plays and reports. Stop when done.
-    if (g_beeping) {
+    // Advance the current SFX; isPlaying() both plays and reports. Stop when done.
+    if (g_sfxPlaying) {
         if (!audioThread || !audioThread->isPlaying()) {
             if (audioThread)
                 audioThread->stop();
-            g_beeping = false;
+            g_sfxPlaying = false;
+            g_sfxPri = 0;
         }
     }
 #endif
@@ -6061,10 +6236,13 @@ int32_t AdvUI::runOnce()
         sawKey = true;
         if (wakeOnly) {
             // swallowed: the wake key must not also act
+            playSfx(SFX_KEY);
         } else if (splashDone)
             handleKey(ch);
-        else
+        else {
             keyDuringSplash = true; // any key dismisses the splash early
+            playSfx(SFX_KEY);
+        }
         kb.trigger(); // re-read the FIFO as we drain (matches the stock poll loop)
     }
     if (sawKey) {
@@ -6235,7 +6413,7 @@ int32_t AdvUI::runOnce()
     bool liveScreen = !splashDone || mode == MODE_BLESCAN || mode == MODE_BLELINK;
     if (!(uiDirty || liveScreen || mode != lastDrawnMode || millis() - lastDrawMs > 10000)) {
 #ifdef HAS_I2S
-        if (g_beeping)
+        if (g_sfxPlaying)
             return 20; // keep pumping the tone at the fast tick
 #endif
         if (kb.navHeld())
@@ -6260,6 +6438,8 @@ int32_t AdvUI::runOnce()
         drawSettings();
     else if (mode == MODE_NETPAGE)
         drawNetPage();
+    else if (mode == MODE_SNDPAGE)
+        drawSoundPage();
     else if (mode == MODE_BLESCAN)
         drawBleScan();
     else if (mode == MODE_BLEPIN)
@@ -6287,7 +6467,7 @@ int32_t AdvUI::runOnce()
 #endif
 
 #ifdef HAS_I2S
-    if (g_beeping)
+    if (g_sfxPlaying)
         return 20; // pump the tone fast until it finishes
 #endif
     if (splashDone && kb.navHeld())
