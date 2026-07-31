@@ -246,12 +246,41 @@ uint32_t g_sfxNagUntil = 0;
 Sfx g_sfxNagTone = SFX_MSG;
 constexpr uint32_t kSfxNagSecs = 15;
 
+// One keypress often calls playSfx twice (e.g. KEY then NAV on Del-filter,
+// CONFIRM then SEND on Enter). Starting the codec twice in one event is the
+// crackle. Batch inside handleKey and flush a single winner at the end.
+bool g_sfxKeyBatch = false;
+uint8_t g_sfxBatch = 0xff; // Sfx or 0xff = none
+bool g_sfxBatchForce = false;
+// Auto-repeat (held arrow/backspace) must not retrigger UI clicks — the gap
+// between short beeps is the "顿顿" stutter. Latch until navHeld() clears.
+bool g_sfxHoldLatch = false;
+
 void saveUiCfg(); // defined with the other UI prefs loaders below
+void scheduleUiCfgSave();
+void flushUiCfgSave();
+
+void beginKeySfxBatch()
+{
+    g_sfxKeyBatch = true;
+    g_sfxBatch = 0xff;
+    g_sfxBatchForce = false;
+}
+
+void endKeySfxBatch(); // plays the winner — defined after playSfx
 
 void applySfxGain()
 {
-    if (audioThread)
-        audioThread->setGain((float)g_sfxVol * 0.05f);
+    if (!audioThread)
+        return;
+    // ESP8266Audio SetGain stores f*64 as uint8. The old linear map
+    // (vol*0.05) put step 1 at ~0.05 → multiplier 3, so RTTTL samples crush
+    // to a few LSBs and sound harsh/crackly. Keep a higher floor; vol 4 is
+    // still near stock 0.2.
+    float g = 0.f;
+    if (g_sfxVol)
+        g = 0.08f + (float)g_sfxVol * 0.042f; // 1≈0.12 … 4≈0.25 … 10≈0.50
+    audioThread->setGain(g);
 }
 
 void stopSfxNag()
@@ -267,6 +296,71 @@ void stopSfxNag()
     }
 }
 
+// CommPuter palette: G6=1568, C7=2093. ampScale 1.0 ≈ their start chime;
+// ~0.35 matches their quieter incoming-message beep.
+void playCommPuterSfx(Sfx s)
+{
+    using Seg = AudioThread::Seg;
+    constexpr float G6 = AudioThread::kG6;
+    constexpr float C7 = AudioThread::kC7;
+    switch (s) {
+    case SFX_KEY: {
+        const Seg p[] = {{C7, 18}};
+        audioThread->beginSinePhrase(p, 1, 0.45f);
+        break;
+    }
+    case SFX_NAV: {
+        const Seg p[] = {{G6, 22}};
+        audioThread->beginSinePhrase(p, 1, 0.40f);
+        break;
+    }
+    case SFX_CONFIRM: {
+        const Seg p[] = {{G6, 28}, {C7, 36}};
+        audioThread->beginSinePhrase(p, 2, 0.55f);
+        break;
+    }
+    case SFX_CANCEL: {
+        const Seg p[] = {{C7, 28}, {G6, 36}};
+        audioThread->beginSinePhrase(p, 2, 0.50f);
+        break;
+    }
+    case SFX_SEND: {
+        const Seg p[] = {{G6, 24}, {0, 8}, {C7, 40}};
+        audioThread->beginSinePhrase(p, 3, 0.55f);
+        break;
+    }
+    case SFX_MSG: {
+        // Scaled-down CommPuter notification two-tone.
+        const Seg p[] = {{G6, 70}, {C7, 90}};
+        audioThread->beginSinePhrase(p, 2, 0.35f);
+        break;
+    }
+    case SFX_FAV: {
+        const Seg p[] = {{G6, 50}, {C7, 50}, {C7, 70}};
+        audioThread->beginSinePhrase(p, 3, 0.55f);
+        break;
+    }
+    case SFX_BOOT: {
+        // CommPuter start chime proportions, shortened for boot splash.
+        const Seg p[] = {{G6, 90}, {C7, 110}};
+        audioThread->beginSinePhrase(p, 2, 0.85f);
+        break;
+    }
+    case SFX_ERROR: {
+        const Seg p[] = {{G6, 40}, {0, 20}, {G6, 50}};
+        audioThread->beginSinePhrase(p, 3, 0.45f);
+        break;
+    }
+    case SFX_ACK: {
+        const Seg p[] = {{G6, 16}, {C7, 28}};
+        audioThread->beginSinePhrase(p, 2, 0.50f);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void playSfx(Sfx s, bool force = false)
 {
     if (!audioThread || s >= kSfxCount)
@@ -276,18 +370,46 @@ void playSfx(Sfx s, bool force = false)
     if (!g_sfxVol)
         return; // muted
     uint8_t pri = kSfxPri[s];
+
+    // Coalesce: keep the highest-priority tone for this keypress.
+    // Same priority: KEY loses to everything else (NAV after KEY wins).
+    if (g_sfxKeyBatch) {
+        if (g_sfxBatch < kSfxCount) {
+            uint8_t op = kSfxPri[g_sfxBatch];
+            if (pri < op)
+                return;
+            if (pri == op) {
+                if (s == SFX_KEY)
+                    return;
+                if (g_sfxBatch != SFX_KEY)
+                    return; // keep the first non-KEY at this tier
+            }
+        }
+        g_sfxBatch = (uint8_t)s;
+        if (force)
+            g_sfxBatchForce = true;
+        return;
+    }
+
+    // Held arrow/backspace auto-repeats: one click per hold, not one per repeat.
+    if (!force && (s == SFX_KEY || s == SFX_NAV)) {
+        if (g_sfxHoldLatch)
+            return;
+        g_sfxHoldLatch = true;
+    }
+
     if (g_sfxPlaying) {
         if (pri < g_sfxPri)
             return; // let the louder alert finish
-        // Key/nav auto-repeat fires ~12 Hz — skip retriggers so a held arrow
-        // clicks once instead of restarting the codec on every tick.
-        if (pri == g_sfxPri && pri <= 1)
+        // Key/nav never cut into an in-progress tone.
+        if (pri <= 1)
+            return;
+        if (pri == g_sfxPri)
             return;
     }
     applySfxGain();
     audioThread->stop();
-    const char *tone = kSfxTone[s];
-    audioThread->beginRttl(tone, strlen(tone));
+    playCommPuterSfx(s);
     g_sfxPlaying = true;
     g_sfxPri = pri;
     // Incoming message tones nag like stock ExternalNotification (replay until timeout).
@@ -295,6 +417,18 @@ void playSfx(Sfx s, bool force = false)
         g_sfxNagTone = s;
         g_sfxNagUntil = millis() + kSfxNagSecs * 1000u;
     }
+}
+
+void endKeySfxBatch()
+{
+    g_sfxKeyBatch = false;
+    if (g_sfxBatch >= kSfxCount)
+        return;
+    Sfx s = (Sfx)g_sfxBatch;
+    bool force = g_sfxBatchForce;
+    g_sfxBatch = 0xff;
+    g_sfxBatchForce = false;
+    playSfx(s, force);
 }
 
 void nudgeSfxVol(int delta)
@@ -306,7 +440,7 @@ void nudgeSfxVol(int delta)
         v = 10;
     g_sfxVol = (uint8_t)v;
     applySfxGain();
-    saveUiCfg();
+    scheduleUiCfgSave(); // don't hit LittleFS on every Ctrl+, tick
     g_volToastMs = millis();
     if (g_sfxVol)
         playSfx(SFX_NAV, true); // preview the new level (does not arm nag)
@@ -316,6 +450,8 @@ void applySfxGain() {}
 void stopSfxNag() {}
 void nudgeSfxVol(int) {}
 void playSfx(Sfx, bool = false) {}
+void beginKeySfxBatch() {}
+void endKeySfxBatch() {}
 #endif
 
 constexpr int kMaxMsgs = 32; // shared across all conversations; DMs are protected by the
@@ -1633,8 +1769,12 @@ void cycleNodeFilter()
 // boot on USB shows the last honest figure instead of a fresh lie. -1 = unknown.
 int g_battRest = -1;
 
+// Debounced LittleFS write for rapid prefs (volume). Cleared by saveUiCfg().
+uint32_t g_uiCfgSaveDue = 0;
+
 void saveUiCfg()
 {
+    g_uiCfgSaveDue = 0; // cancel any pending debounce
     auto f = FSCom.open(kUiCfgPath, FILE_O_WRITE);
     if (!f)
         return;
@@ -1646,6 +1786,21 @@ void saveUiCfg()
     f.write(&g_sfxVol, 1);            // master volume 0..10
     f.write(&g_nameStyle, 1);         // Device → Names (Short / Long / ID)
     f.close();
+}
+
+// Volume nudges fire many times per second — defer the FS write so the list
+// redraw + beep aren't blocked by LittleFS on every tick.
+void scheduleUiCfgSave()
+{
+    g_uiCfgSaveDue = millis() + 500;
+}
+void flushUiCfgSave()
+{
+    if (!g_uiCfgSaveDue)
+        return;
+    if ((int32_t)(millis() - g_uiCfgSaveDue) < 0)
+        return;
+    saveUiCfg();
 }
 
 void loadUiCfg()
@@ -7213,6 +7368,12 @@ void AdvUI::openSetting(int item)
 
 void AdvUI::handleKey(char ch)
 {
+    // Coalesce every playSfx in this press into one winner (see g_sfxKeyBatch).
+    struct KeySfxGuard {
+        KeySfxGuard() { beginKeySfxBatch(); }
+        ~KeySfxGuard() { endKeySfxBatch(); }
+    } keySfxGuard;
+
     unsigned char c = (unsigned char)ch;
     bool esc = c == 0x1b;   // ESC
     bool bksp = c == 0x08;  // BSP
@@ -7224,7 +7385,8 @@ void AdvUI::handleKey(char ch)
     bool tab = c == 0x09;   // TAB   -> emoji picker
     bool printable = c >= 0x20 && c < 0x7f;
 
-    // Key feedback first; later actions (send / delete) may override with a louder SFX.
+    // Provisional key-class cue; a later louder call in this handler replaces it
+    // (SEND beats CONFIRM, NAV beats KEY). Only one tone starts, at flush.
     // On the Sound page itself stay quiet — Enter's toggle preview is the only cue.
     // Volume nudges play their own preview inside nudgeSfxVol.
     // Chats-home blank is silent (like locking a phone) — skip the cancel beep.
@@ -8201,6 +8363,8 @@ int32_t AdvUI::runOnce()
         inited = true;
     }
 
+    flushUiCfgSave(); // deferred volume (etc.) prefs — never block a key beep
+
     { // Heap watchdog: log ONLY on a fresh all-time low (>=1 KB below the last), so a
       // stable device stays silent — no periodic spam, nothing to grow an SD log. A
       // leak shows as a stepping descent; steady operation prints nothing after warmup.
@@ -8327,7 +8491,8 @@ int32_t AdvUI::runOnce()
     }
 
 #ifdef HAS_I2S
-    // Advance the current SFX; isPlaying() both plays and reports.
+    // Track SFX completion. AudioThread::runOnce() is the only pump —
+    // isPlaying() is query-only (dual-pump raced and crackled randomly).
     // Message tones nag like stock ExternalNotification: when the phrase ends
     // and the nag window is still open, start it again.
     if (g_sfxPlaying || g_sfxNagUntil) {
@@ -8345,8 +8510,7 @@ int32_t AdvUI::runOnce()
                 }
             } else if (!playing && g_sfxVol && (g_sfxMask & (1u << g_sfxNagTone))) {
                 applySfxGain();
-                const char *tone = kSfxTone[g_sfxNagTone];
-                audioThread->beginRttl(tone, strlen(tone));
+                playCommPuterSfx(g_sfxNagTone);
                 g_sfxPlaying = true;
                 g_sfxPri = kSfxPri[g_sfxNagTone];
             }
@@ -8384,6 +8548,10 @@ int32_t AdvUI::runOnce()
         lastActivityMs = millis();
         uiDirty = true;
     }
+#ifdef HAS_I2S
+    if (!kb.navHeld())
+        g_sfxHoldLatch = false; // next physical press may click again
+#endif
     if (wakeOnly && sawKey)
         screenWake();
     kb.clearInt(); // re-arm the TCA8418 interrupt, else it stops reporting after the first event
@@ -8567,9 +8735,8 @@ int32_t AdvUI::runOnce()
             screenWake(); // e.g. the pairing PIN screen opened while dark
         else {
 #ifdef HAS_I2S
-            // RTTTL is advanced by isPlaying()/loop(); 200 ms idle ticks underrun
-            // the I2S buffer (choppy ringtone while pocket-dark). Keep the fast
-            // cadence for the whole nag window so replays also start on time.
+            // AudioThread self-pumps; keep a fast AdvUI tick so nag replays /
+            // g_sfxPlaying clear promptly while the screen is dark.
             if (g_sfxPlaying || g_sfxNagUntil)
                 return 20;
 #endif
@@ -8587,7 +8754,7 @@ int32_t AdvUI::runOnce()
     if (!(uiDirty || liveScreen || mode != lastDrawnMode || millis() - lastDrawMs > 10000)) {
 #ifdef HAS_I2S
         if (g_sfxPlaying)
-            return 20; // keep pumping the tone at the fast tick
+            return 20; // notice tone end promptly; AudioThread does the pump
 #endif
         if (kb.navHeld())
             return 40; // a held key is auto-repeating: keep the fast cadence

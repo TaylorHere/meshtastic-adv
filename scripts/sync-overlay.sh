@@ -114,19 +114,10 @@ if [ -f "$ESP32" ] && ! grep -q 'advui-inject-companionbt' "$ESP32"; then
   echo "injected advui companion-BT memory carve-out into main-esp32.cpp"
 fi
 
-# AudioThread: expose SetGain so ADV UI can offer a master volume control.
-AT="$FW/src/AudioThread.h"
-if [ -f "$AT" ] && ! grep -q 'advui-inject-setgain' "$AT"; then
-  git -C "$FW" apply "$ROOT/overlay/patches/audiothread-setgain.patch"
-  echo "injected advui setGain into AudioThread.h"
-fi
-
-# AudioThread: self-pump RTTTL at ~20 ms so tones stay smooth while the UI is
-# idle/dark (AdvUI alone only ticks every 200 ms with the screen off).
-if [ -f "$AT" ] && ! grep -q 'advui-inject-rtttl-pump' "$AT"; then
-  git -C "$FW" apply "$ROOT/overlay/patches/audiothread-rtttl-pump.patch"
-  echo "injected advui RTTTL pump into AudioThread.h"
-fi
+# AudioThread: ADV UI replaces stock wholesale (SetGain, RTTTL self-pump,
+# soft-stop without I2S uninstall, enveloped key/nav beeps). Always copy so
+# firmware submodule updates never silently drop our audio path.
+cp "$ROOT/overlay/src/AudioThread.h" "$FW/src/AudioThread.h"
 
 # main.cpp: after NodeDB loads prefs and before Bluetooth memory may be released,
 # park the phone peripheral when companion mode is selected so PowerFSM never
