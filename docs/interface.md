@@ -67,7 +67,12 @@ Your recent conversations — DMs and channels mixed, newest first.
   the last word was yours.
 - **Enter** opens the conversation **at the first unread message**.
 - **← / →** un-favourite / favourite the selected contact or channel.
+- **Ctrl+, / Ctrl+.** (also **Ctrl+&lt; / Ctrl+&gt;**): master volume **0–10** (toast + preview beep; persisted in `/advui_ui.bin`).
 - **Typing** searches *all* nodes to start a new chat; **Tab** switches to the full node list.
+- **GPS** (when enabled): compact status just left of the battery — `GPS?` (module quiet),
+  `GPS` (searching), `8sat`-style lock count (green), or `Fix` (fixed position). Hidden if
+  GPS is off / not present. Same readout on the node list. *(vs anton-vinogradov @ `64fd214`:
+  not present — added in `764fcd7`)*
 - In companion mode a small **Bluetooth rune** next to the title shows the link state
   (green = linked, yellow = reconnecting, red = down).
 
@@ -76,16 +81,21 @@ Your recent conversations — DMs and channels mixed, newest first.
 Everyone the node DB knows, one row per node.
 
 ```
- 42 nodes                  [2 new]  78%    <- nodes known to the mesh · battery
+ 42 · Online               78%    <- count · active filter · battery
  ------------------------------------------
  ✉ ksv-relay      ▂▄▆_   →1   4m    CLI
  * SPb Gate       ▂▄▆█   →0   now   RTR    <- * favourite (yellow)
    Neva Bridge    ▁___   →3   12m   RTR
- </>fav  ENTER open  type find  ESC/Tab chats
+ Del filter  </>fav  ENTER  type  ESC
 ```
 
 - **Sort:** unread first → favourites → nodes you talk to → everyone else by hop distance.
+- **Filter (Del):** cycles **All → Online (heard in 2 h) → LoRa → MQTT → Favourites → Unread**.
+  AND'd with type-to-search; label next to the count when not All. Channels ignore transport
+  filters (LoRa/MQTT/Online) but respect Favourites / Unread. Empty type-to-search **Del**
+  uses the same cycle. *(vs anton-vinogradov @ `64fd214`: not present — `764fcd7`)*
 - **↑ / ↓** move (the list scrolls), **Enter** opens the node, **← / →** manage favourites,
+  **Ctrl+Enter** opens **Node info** (full fields; footer **T** starts traceroute),
   **typing** filters by name, **ESC** or **Tab** returns to Chats.
 
 Reading a row:
@@ -129,11 +139,17 @@ the middle, the compose bar sits at the bottom.
   of the thread walks back through them 16 at a time (the footer shows `history N/K`;
   ↓ keeps walking back toward newer; **ESC** leaves the chat as usual). Deleting a chat
   wipes its archive too.
-- **Type** and hit **Enter** to send. **Fn+L** toggles the Cyrillic transliteration layer
-  (the `RU`/`EN` badge on the compose bar; the choice persists). It's phonetic:
-  `zh`→ж · `sh`→ш · `ch`→ч · `sch`→щ · `ya`→я · `yu`→ю · `yo`→ё · `ye`→э · `y`→ы ·
-  `j`→й · `x`→ъ · `'`→ь · `h`→х · `c`→ц · `e`→е · `q`→я. **Tab** opens the emoji
-  palette (~24 icons, arrows + Enter to insert; emoji render inline in text).
+- **Type** and hit **Enter** to send. **Fn+L** cycles the input layer
+  **EN → RU → PY → SP** (badge on the compose bar; persisted). *(vs anton-vinogradov @
+  `64fd214`: EN↔RU toggle only — extended in `ef47747`)*
+  - **RU** — Cyrillic translit: `zh`→ж · `sh`→ш · `ch`→ч · `sch`→щ · `ya`→я · `yu`→ю ·
+    `yo`→ё · `ye`→э · `y`→ы · `j`→й · `x`→ъ · `'`→ь · `h`→х · `c`→ц · `e`→е · `q`→я.
+  - **PY / SP** — on-device Chinese IME (lexicon in firmware). Type latin; preview shows
+    raw (+ `=pinyin` in SP) and candidates (**`1`–`3`** pick; **`[` / `]`** page).
+    **SP** is **小鹤双拼** with dual finals (e.g. `kk` → `kuai`, `jk` → `jing`).
+    No hit: PY keeps the raw latin; SP may commit the decoded pinyin.
+  - **Tab** opens the emoji palette (~24 icons, arrows + Enter to insert; emoji render
+    inline in text).
 - **← / →** enter *message pick* mode: ↑/↓ choose a received message, then
   - **→ reaction** — a quick strip of tapbacks (`</>` pick, Enter sends). Reactions from
     others (including phone apps) show under the message they refer to.
@@ -147,23 +163,29 @@ the middle, the compose bar sits at the bottom.
 
 ### Settings (long-press ESC anywhere)
 
-Two levels: the top menu shows sections with a live preview of the key value; Enter opens
-a section (or WiFi / MQTT / Radio directly), ESC steps back up.
+Two levels: the top menu lists sections (and a few direct pages); Enter opens a section,
+ESC steps back up. Layout mirrors stock Meshtastic config groups.
 
-| Section | Rows |
-| ------- | ---- |
-| **Node**   | **Name** and **Short** — the node's long/short names (text editor)         |
-| **LoRa**   | **Region** (required on first boot) · **Preset** (LongFast, MediumFast, …) · **Frequency** (slot override, MHz) · **Channel** (primary name; key kept) · **Role** (Client, Client Mute/Hidden, Router (Late), Repeater, Tracker, Sensor, TAK) · **Hops** (1–7) · **Power** (region max or 2–22 dBm) · **Rebroadcast** (All / Local only / Known only / Core ports only / None) |
-| **WiFi**   | join a network (NTP time comes with it); enabling WiFi turns Bluetooth off |
-| **MQTT**   | bridge the mesh to the internet: default public broker or your own         |
-| **Device** | **UTC** — offset picker with city labels, drives all timestamps · **Clock** — the device time, `not set` until it syncs; type `HH:MM` to set it by hand when there's no phone, NTP or GPS node around (the clock resets on every reboot, and messages received while it's unset stay timeless) · **Screen** — auto-off timeout (15 s … 5 min or never; default 5 min) · **Font** — where the Unicode font came from (`flash` / `sd` / `off`), read-only |
-| **Radio**  | **Onboard (Cap LoRa)** or **Companion via BLE** — see below                |
+| Top entry | Content |
+| --------- | ---- |
+| **Node**   | **Name** · **Short** |
+| **LoRa**   | **Region** · **Preset** · **Slot** (`channel_num`) · **Frequency** (MHz override) · **Role** · **Hops** · **Power** · **Rebroadcast** |
+| **Position** | **GPS** · **PosBcast** · **PosSmart** · **GpsUpdate** |
+| **Channels** | Primary **ChanName** · **ChanPSK** (`default` / `none` / `aq==` / base64) · **Uplink** · **Downlink** |
+| **Network** | WiFi on/SSID/password (enabling WiFi turns Bluetooth off) |
+| **MQTT**   | enable · server · user · password · root · encryption · TLS |
+| **Bluetooth** | enabled (save + reboot) |
+| **Power**  | power saving · wait Bluetooth |
+| **Device** | **UTC** · **Clock** · **Sort** · **Screen** · **Font** · **Buzzer** · **NodeInfo** interval · **Reboot** (Enter twice) |
+| **Modules** | NeighborInfo / ExtNotify / Telemetry toggles (local; reboot on save when dirty) |
+| **Radio**  | Onboard Cap LoRa or Companion via BLE |
+| **Sound**  | Per-tone on/off incl. **Ack**; Message/Favourite use Mesh Kit ringtone |
 
-**↑/↓** move, **Enter** edits (or toggles), **ESC** backs out. Changes that affect the radio
-(everything under LoRa, WiFi / MQTT, Radio mode) reboot the device to apply.
+**↑/↓** move, **Enter** edits (or toggles), **ESC** backs out. Radio-affecting changes
+(LoRa / Position / BT / Power / Network / MQTT / Modules) reboot to apply.
 
-In **companion mode** the Node and LoRa sections show — and edit — **the linked node**
-instead (see below); WiFi / MQTT / Device / Radio stay local to the Cardputer.
+In **companion mode** Node / LoRa / Position / Channels / Bluetooth / Power / Device can
+mirror and remote-admin the linked node; Network / MQTT / Modules / Radio / Sound stay local.
 
 ### Companion mode (Settings → Radio → Companion via BLE)
 
@@ -198,9 +220,15 @@ reminds you).
 ## Odds and ends
 
 - **History survives reboots** — the message ring (with reactions and reply links) is
-  persisted to flash, as are all settings.
-- **Sound + light:** one beep + green LED flash for favourites, a blue flash for everyone
-  else — never a buzz per packet.
+  persisted to flash, as are all settings (Sound mask, volume, node filter in
+  `/advui_ui.bin`).
+- **Sound + light:** prioritized RTTTL tones (incl. delivery Ack). Incoming **Message** /
+  **Favourite** play the stock Cardputer Mesh Kit ringtone (favourite adds a bright
+  lead-in) and **nag for 15 s** like ExternalNotification — any key cancels. Master
+  volume is **Ctrl+&lt;&gt;** on the Chats list. Mute individual tones under **Settings → Sound**.
+- **Companion boot:** *(vs anton-vinogradov @ `64fd214` — fixed in `764fcd7`)* enabling
+  Companion no longer black-screens on reboot: `advuiPrepareCompanionBoot()` parks the
+  phone peripheral early; `esp32-companion-bt-mem.patch` keeps BLE DRAM for central mode.
 - **Screen auto-off** cuts the whole display rail after the configured idle time. Any key
   wakes it (that key is swallowed); incoming messages don't light it up — the beep and the
   LED do the notifying, the unread badges are there when you wake it.

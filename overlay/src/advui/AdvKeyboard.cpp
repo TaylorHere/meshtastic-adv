@@ -22,8 +22,11 @@ constexpr uint32_t kRepeatMaxMs = 15000;  // failsafe if the release event got l
 
 constexpr uint8_t modifierFnKey = 2;
 constexpr uint8_t modifierFn = 0b0010;
+constexpr uint8_t modifierCtrlKey = 3;
+constexpr uint8_t modifierCtrl = 0b0100;
 constexpr uint8_t modifierShiftKey = 6;
 constexpr uint8_t modifierShift = 0b0001;
+constexpr uint8_t kEnterKey = 54; // TapMap index of Key::SELECT
 
 // Chars per key (base / shift / fn), and the modulus for cycling through them.
 // Ported verbatim from the stock CardputerKeyboard.
@@ -261,14 +264,38 @@ void AdvKeyboard::released()
         return;
     }
 
-    // The four arrow keys (, ; . /) emit their arrow code while navigating, but their
-    // literal symbol while typing (navKeys == false) — otherwise '.' etc. are untypable.
-    if (modifierFlag == 0 && navKeys &&
-        (last_key == 43 || last_key == 46 || last_key == 47 || last_key == 51)) {
-        modifierFlag = modifierFn;
+    // Ctrl+Enter opens node detail; Ctrl+, / Ctrl+. (also Shift → < >) adjusts volume.
+    // Ctrl alone is a sticky modifier like Shift/Fn.
+    if (modifierFlag & modifierCtrl) {
+        if (last_key == kEnterKey) {
+            queueEvent(AdvKeyboard::kNodeInfo);
+            if (!isModifierKey(last_key))
+                modifierFlag = 0;
+            return;
+        }
+        if (last_key == 43) { // ',' / '<'
+            queueEvent(AdvKeyboard::kVolDown);
+            if (!isModifierKey(last_key))
+                modifierFlag = 0;
+            return;
+        }
+        if (last_key == 47) { // '.' / '>'
+            queueEvent(AdvKeyboard::kVolUp);
+            if (!isModifierKey(last_key))
+                modifierFlag = 0;
+            return;
+        }
     }
 
-    queueEvent(TapMap[last_key][modifierFlag % TapMod[last_key]]);
+    // The four arrow keys (, ; . /) emit their arrow code while navigating, but their
+    // literal symbol while typing (navKeys == false) — otherwise '.' etc. are untypable.
+    uint8_t mapMod = modifierFlag & (modifierShift | modifierFn);
+    if (mapMod == 0 && navKeys &&
+        (last_key == 43 || last_key == 46 || last_key == 47 || last_key == 51)) {
+        mapMod = modifierFn;
+    }
+
+    queueEvent(TapMap[last_key][mapMod % TapMod[last_key]]);
 
     if (!isModifierKey(last_key))
         modifierFlag = 0;
@@ -280,11 +307,13 @@ void AdvKeyboard::updateModifierFlag(uint8_t key)
         modifierFlag ^= modifierShift;
     else if (key == modifierFnKey)
         modifierFlag ^= modifierFn;
+    else if (key == modifierCtrlKey)
+        modifierFlag ^= modifierCtrl;
 }
 
 bool AdvKeyboard::isModifierKey(uint8_t key)
 {
-    return (key == modifierShiftKey || key == modifierFnKey);
+    return (key == modifierShiftKey || key == modifierFnKey || key == modifierCtrlKey);
 }
 
 } // namespace advui

@@ -29,16 +29,18 @@ You get a device that boots straight into a usable messenger: pick a contact, ty
 - **💬 Direct messages** — open a node, type, send. PKI-encrypted DMs like the phone app.
 - **📢 Channels** — read and broadcast to any channel, right alongside your DMs.
 - **✅ Delivery status** — every sent message shows *sending* (dot) → *delivered* (green check, from the routing ACK) → *failed* (red ✗ with the reason). Channel broadcasts get a "sent" check.
-- **⌨️ Cyrillic input + 😀 emoji** — type Russian on the Latin keyboard via a live transliteration layer (**Fn+L**); receive/render non-Latin text and inline emoji bitmaps; a **Tab** palette inserts emoji.
+- **⌨️ Cyrillic / Chinese input + 😀 emoji** — **Fn+L** cycles **EN → RU → PY → SP** (English, Cyrillic translit, full pinyin, shuangpin); receive/render non-Latin text and inline emoji bitmaps; a **Tab** palette inserts emoji. *(delta vs [anton-vinogradov/meshtastic-adv](https://github.com/anton-vinogradov/meshtastic-adv): was EN/RU toggle only — `ef47747`)*
 - **🈶 Full Unicode text** — CJK, Greek, Hebrew, Arabic… any script in the Basic Multilingual Plane, plus the emoji blocks (reactions from phone users render as glyphs, not tofu), via a GNU Unifont partition the installer flashes automatically (Latin/Cyrillic stay on the fast embedded font).
 - **📇 Node list** — press **Tab** for everyone on the mesh, with a signal-bar meter (from SNR), hop count, last-heard age and role, in fixed columns.
+- **Del filter** — on the node list (and empty type-to-search), **Del** cycles **All → Online (2 h) → LoRa → MQTT → Favourites → Unread**; AND'd with the search query; label next to the count. *(delta vs [anton-vinogradov/meshtastic-adv](https://github.com/anton-vinogradov/meshtastic-adv) `64fd214` — `764fcd7`)*
+- **🛰️ GPS header** — on Chats / Nodes, compact status left of the battery (`GPS?` / `GPS` / `8sat` / `Fix`); hidden when GPS is off. *(delta: `764fcd7`)*
 - **🔎 Contact search** — start typing to find any node and start a new chat.
 - **⭐ Favourites** — flag contacts and channels; they get priority alerts.
-- **🔔 Sound + light** — a single beep **and** a green LED flash from a favourite; a blue flash for everyone else (no buzzing on every packet).
+- **🔔 Sound + light** — prioritized RTTTL tones (incl. delivery **Ack**); incoming Message/Favourite use the stock Mesh Kit ringtone (favourite adds a bright lead-in) and **nag for 15 s** like ExternalNotification (any key cancels). On the **Chats** list, **Ctrl+, / Ctrl+.** (or **Ctrl+&lt; / Ctrl+&gt;**) set master volume 0–10 (persisted). **Settings → Sound** toggles each effect.
 - **🕘 Timestamps** — compact local `HH:MM` on every message, with a UTC-offset (city) picker and a manual clock setting for meshes with no time source.
 - **📡 WiFi + MQTT, on-device** — join WiFi and bridge the mesh to the internet over MQTT (default public broker or your own), configured right on the device — no phone needed. WiFi also sets the clock via NTP.
 - **💾 History that survives reboots — and eviction** — the live conversation window is persisted to flash, and older messages move to a 256-deep flash archive you can page back into right in the thread.
-- **⚙️ On-device settings** — name, region, modem preset, frequency, channel, role, hop limit, TX power, rebroadcast mode, UTC, WiFi and MQTT, all editable on the device (long-press **ESC**).
+- **⚙️ On-device settings** — stock-style sections: Node, LoRa (incl. **Frequency Slot**), Position, Channels (name/PSK/uplink/downlink), Network, MQTT, Bluetooth, Power, Device (buzzer / NodeInfo interval / **Reboot**), Modules, Radio, Sound — long-press **ESC**.
 - **🔋 Screen auto-off** — the display powers down after 15 s…5 min idle (your pick); any key wakes it, alerts still beep and flash the LED while it's dark.
 - **📱 Phone app still works** — the stock Bluetooth API stays on: pair the official Meshtastic app (the Cardputer shows the pairing PIN) and use it alongside the on-device UI.
 - **🔗 Companion mode** — no LoRa cap? Pair the Cardputer with **any stock Meshtastic node** (Heltec, T-Beam, RAK…) over Bluetooth and use its radio: the whole chat UI above, through the other node. [Details below.](#companion-mode-drive-another-node-over-ble)
@@ -75,16 +77,32 @@ Everything is keyboard-driven. The footer of each screen shows the live hints.
 |---|---|---|
 | Chats (home) | **↑ / ↓** · **Enter** | move · open the conversation |
 | Chats (home) | **← / →** | favourite / un-favourite |
+| Chats (home) | **Ctrl+, / Ctrl+.** (or **Ctrl+&lt; / Ctrl+&gt;**) | master volume down / up (0–10) |
 | Chats (home) | *type* | search all nodes to start a new chat |
 | Chats (home) | **Tab** | switch to the full node list (and back) |
 | Conversation | *type* · **Enter** | write a reply · send |
-| Conversation | **Fn+L** | toggle Cyrillic (translit) input |
+| Conversation | **Fn+L** | cycle input mode EN → RU → PY → SP (SP = **小鹤双拼**, dual finals) |
 | Conversation | **Tab** | emoji palette |
 | Conversation | **↑ / ↓** | scroll through history |
 | Conversation | **ESC** | back |
+| Node list / chats | **Ctrl+Enter** | Node info (fields + **T** traceroute) |
+| Nodes / empty search | **Del** | cycle node filter All → Online → LoRa → MQTT → Favourites → Unread |
 | Anywhere | **long-press ESC** | open Settings |
 
-In Settings, **↑/↓** move, **Enter** edits (toggles for on/off items), **ESC** goes back. Changing Region/Preset/Frequency/Channel, or WiFi/MQTT, reboots to apply. Enabling WiFi turns Bluetooth off (Meshtastic behaviour).
+In Settings, **↑/↓** move, **Enter** edits (toggles for on/off items), **ESC** goes back. Changing Region/Preset/Slot/Frequency/Channel, Position/BT/Power, WiFi/MQTT, or Modules that need it, reboots to apply. Enabling WiFi turns Bluetooth off (Meshtastic behaviour). **Sound** toggles each UI tone without rebooting; volume is adjusted from the Chats list.
+
+## Changes vs [anton-vinogradov/meshtastic-adv](https://github.com/anton-vinogradov/meshtastic-adv)
+
+Compared at merge-base **`64fd214`** (`v0.4.29` installer). Diff: `git diff 64fd214...HEAD -- . ':!firmware'`.
+
+| Commit / area | What changed vs that upstream |
+|---|---|
+| [`ef47747`](https://github.com/TaylorHere/meshtastic-adv/commit/ef47747) | **Fn+L** EN↔RU → **EN → RU → PY → SP**; on-device lexicon + candidates |
+| [`c2f56c3`](https://github.com/TaylorHere/meshtastic-adv/commit/c2f56c3) | Prioritized multi-SFX + **Settings → Sound** |
+| [`764fcd7`](https://github.com/TaylorHere/meshtastic-adv/commit/764fcd7) | Companion BLE boot unbrick; **Del** node filters; **GPS** header |
+| *(this tree)* | Settings aligned to stock menus (Position / Channels / BT / Power / Modules / Slot / Reboot); Message/Favourite = Mesh Kit ringtone + **15 s nag**; **Ctrl+&lt;&gt;** volume on Chats; **Ack** tone; **小鹤双拼** dual finals; Node info + traceroute |
+
+Touched paths: `overlay/src/advui/*`, `overlay/patches/{esp32-companion-bt-mem,audiothread-setgain}.patch`, `scripts/{sync-overlay,flash}.sh`.
 
 ## Companion mode: drive another node over BLE
 
@@ -143,9 +161,9 @@ Requires PlatformIO. The build env is `m5stack-cardputer-adv-advui`. `scripts/sy
 
 ## Status
 
-The read **and** write paths are done and running on real hardware: node list, DMs, channels, delivery status, Cyrillic, emoji, reactions, replies, favourites, sound, timestamps, persisted history, on-device settings and BLE companion mode all work today. Companion mode is verified end-to-end over the air (encrypted DM through the linked node, routing ACK back).
+The read **and** write paths are done and running on real hardware: node list, DMs, channels, delivery status, Cyrillic / pinyin / 小鹤双拼, emoji, reactions, replies, favourites, Mesh Kit ringtone nag + volume, GPS header, timestamps, stock-aligned Settings, persisted history, and BLE companion mode. Companion mode is verified end-to-end over the air; companion boot no longer bricks after enabling Companion (`764fcd7`).
 
-Next up: full-Unicode font from SD (CJK) and quality-of-life polish.
+Next up: quality-of-life polish.
 
 ## License
 

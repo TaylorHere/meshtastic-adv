@@ -1,5 +1,6 @@
 #include "AdvUI.h"
 #include "AdvBle.h"
+#include "AdvImeLexicon.h"
 #include "AdvVersion.h"
 #include "AdvFont.h"
 #include "BluetoothStatus.h"
@@ -48,9 +49,43 @@ namespace
 // LovyanGFX wrapper for the embedded Cyrillic font — used for message text.
 const lgfx::U8g2font cyrFont(u8g2_font_9x15_t_cyrillic);
 
+int utf8Len(unsigned char c); // defined with the message/UTF-8 helpers below
+int lineWidthEmotes(lgfx::LGFXBase *g, const char *s);
+int printLineEmotes(lgfx::LGFXBase *g, int x, int y, const char *s, uint16_t color, int emojiDy = 0);
+
 const char *nodeName(const meshtastic_NodeInfoLite *n)
 {
     return n->long_name[0] ? n->long_name : n->short_name;
+}
+
+// True when every UTF-8 sequence in s is complete (NodeInfoLite short_name is
+// only 4 usable bytes — a 2-hanzi short gets truncated mid-character on disk).
+bool utf8Complete(const char *s)
+{
+    while (*s) {
+        int l = utf8Len((unsigned char)*s);
+        for (int i = 1; i < l; i++) {
+            if (!s[i] || ((unsigned char)s[i] & 0xC0) != 0x80)
+                return false;
+        }
+        s += l;
+    }
+    return true;
+}
+
+// List rows always prefer the short name so the column is consistent; fall back
+// to long / !id when short is empty or truncated mid-UTF-8 (common for CJK).
+const char *nodeListName(const meshtastic_NodeInfoLite *n)
+{
+    if (n->short_name[0] && utf8Complete(n->short_name))
+        return n->short_name;
+    if (n->long_name[0] && utf8Complete(n->long_name))
+        return n->long_name;
+    if (n->long_name[0])
+        return n->long_name;
+    if (n->short_name[0])
+        return n->short_name;
+    return "";
 }
 
 bool isFav(const meshtastic_NodeInfoLite *n)
@@ -137,40 +172,79 @@ enum Sfx : uint8_t {
     SFX_MSG,      // ordinary incoming message
     SFX_FAV,      // favourite incoming message
     SFX_BOOT,     // boot chime
-    SFX_ERROR     // send failed / destructive confirm
+    SFX_ERROR,    // send failed / destructive confirm
+    SFX_ACK       // delivery ACK (green check)
 };
-constexpr int kSfxCount = SFX_ERROR + 1;
+constexpr int kSfxCount = SFX_ACK + 1;
 constexpr uint16_t kSfxMaskAll = (uint16_t)((1u << kSfxCount) - 1);
 // Bit i enabled = play Sfx i. Default all on; persisted in /advui_ui.bin.
 uint16_t g_sfxMask = kSfxMaskAll;
+// Master volume 0..10 → I2S gain 0.00..0.50. Default 4 = stock SetGain(0.2).
+uint8_t g_sfxVol = 4;
+uint32_t g_volToastMs = 0; // Chats list shows "Vol N/10" briefly after a nudge
 const char *const kSfxLabels[kSfxCount] = {"Key click", "Navigate", "Confirm", "Cancel", "Send",
-                                           "Message",   "Favourite", "Boot",    "Error"};
+                                           "Message",   "Favourite", "Boot",    "Error",  "Ack"};
 
 #ifdef HAS_I2S
-// Priority: key/nav < confirm/cancel < send/error < msg < fav < boot.
+// Priority: key/nav < confirm/cancel < send/error/ack < msg < fav < boot.
 // A weaker sound never cuts off a stronger one still playing.
-const uint8_t kSfxPri[] = {1, 1, 2, 2, 3, 4, 5, 6, 3};
+const uint8_t kSfxPri[] = {1, 1, 2, 2, 3, 4, 5, 6, 3, 3};
 const char kSfxKey[] = "k:d=32,o=6,b=480:c";
 const char kSfxNav[] = "n:d=32,o=5,b=420:e";
 const char kSfxConfirm[] = "c:d=16,o=6,b=260:c,e";
 const char kSfxCancel[] = "x:d=16,o=5,b=260:e,c";
 const char kSfxSend[] = "s:d=16,o=6,b=280:g,b";
-const char kSfxMsg[] = "m:d=16,o=5,b=220:c,e";
-const char kSfxFav[] = "f:d=8,o=6,b=200:g,b,d7";
+// Ordinary = stock Cardputer Mesh Kit ringtone (USERPREFS_RINGTONE_RTTTL) verbatim.
+// Favourite = bright ascending lead-in, then the same ringtone, so it is clearly
+// related but harder to miss.
+const char kSfxMsg[] =
+    "m:d=32,o=5,b=565:f6,p,f6,4p,p,f6,p,f6,2p,p,b6,p,b6,p,b6,p,b6,p,b,p,b,p,b,p,b,p,b,p,b,p,b,p,b,1p.,2p.,p";
+const char kSfxFav[] =
+    "f:d=32,o=5,b=565:c7,p,e7,p,g7,4p,f6,p,f6,4p,p,f6,p,f6,2p,p,b6,p,b6,p,b6,p,b6,p,b,p,b,p,b,p,b,p,b,p,b,p,b,p,b,1p.,2p.,p";
 const char kSfxBoot[] = "b:d=8,o=5,b=150:c,e,g,c6";
 const char kSfxError[] = "e:d=16,o=4,b=150:a,a";
+const char kSfxAck[] = "a:d=32,o=6,b=360:e,a"; // short uptick when a DM is acked
 const char *const kSfxTone[] = {kSfxKey, kSfxNav, kSfxConfirm, kSfxCancel, kSfxSend,
-                                kSfxMsg, kSfxFav, kSfxBoot, kSfxError};
+                                kSfxMsg, kSfxFav, kSfxBoot, kSfxError, kSfxAck};
 
 bool g_sfxPlaying = false;
 uint8_t g_sfxPri = 0;
+// Message ringtone nag (stock ExternalNotification): keep replaying until
+// nag_timeout elapses or the user presses a key. Default 15 s matches
+// default_ringtone_nag_secs when USERPREFS_RINGTONE_NAG_SECS is unset.
+uint32_t g_sfxNagUntil = 0;
+Sfx g_sfxNagTone = SFX_MSG;
+constexpr uint32_t kSfxNagSecs = 15;
+
+void saveUiCfg(); // defined with the other UI prefs loaders below
+
+void applySfxGain()
+{
+    if (audioThread)
+        audioThread->setGain((float)g_sfxVol * 0.05f);
+}
+
+void stopSfxNag()
+{
+    if (!g_sfxNagUntil)
+        return;
+    g_sfxNagUntil = 0;
+    // Stock ExternalNotification stops the ringtone on any input.
+    if (g_sfxPlaying && audioThread) {
+        audioThread->stop();
+        g_sfxPlaying = false;
+        g_sfxPri = 0;
+    }
+}
 
 void playSfx(Sfx s, bool force = false)
 {
-    if (!audioThread || s > SFX_ERROR)
+    if (!audioThread || s >= kSfxCount)
         return;
     if (!force && !(g_sfxMask & (1u << s)))
         return; // disabled in Settings → Sound
+    if (!g_sfxVol)
+        return; // muted
     uint8_t pri = kSfxPri[s];
     if (g_sfxPlaying) {
         if (pri < g_sfxPri)
@@ -180,27 +254,77 @@ void playSfx(Sfx s, bool force = false)
         if (pri == g_sfxPri && pri <= 1)
             return;
     }
+    applySfxGain();
     audioThread->stop();
     const char *tone = kSfxTone[s];
     audioThread->beginRttl(tone, strlen(tone));
     g_sfxPlaying = true;
     g_sfxPri = pri;
+    // Incoming message tones nag like stock ExternalNotification (replay until timeout).
+    if (s == SFX_MSG || s == SFX_FAV) {
+        g_sfxNagTone = s;
+        g_sfxNagUntil = millis() + kSfxNagSecs * 1000u;
+    }
+}
+
+void nudgeSfxVol(int delta)
+{
+    int v = (int)g_sfxVol + delta;
+    if (v < 0)
+        v = 0;
+    if (v > 10)
+        v = 10;
+    g_sfxVol = (uint8_t)v;
+    applySfxGain();
+    saveUiCfg();
+    g_volToastMs = millis();
+    if (g_sfxVol)
+        playSfx(SFX_NAV, true); // preview the new level (does not arm nag)
 }
 #else
+void applySfxGain() {}
+void stopSfxNag() {}
+void nudgeSfxVol(int) {}
 void playSfx(Sfx, bool = false) {}
 #endif
 
 constexpr int kMaxMsgs = 32; // shared across all conversations; DMs are protected by the
                              // channel-first eviction (addMsg), not by size, so this stays small
                              // to keep the heap margin — a connected phone + BLE runs it thin
-constexpr int kNumSettings = 20; // flat items: Name..Sort, Sound
+constexpr int kNumSettings = 34;
 
 // The Settings menu is two-level: the top lists sections (plus WiFi/MQTT/Radio/Sound
 // as direct entries); a section lists indices into the flat item table.
-const uint8_t kSecNode[] = {0, 1};                    // Name, Short
-const uint8_t kSecLora[] = {2, 3, 4, 5, 6, 7, 8, 9};  // Region..Rebroadcast
-const uint8_t kSecDevice[] = {10, 16, 18, 13, 17, 15}; // UTC, Clock, Sort, Screen, GPS, Font (read-only)
-constexpr int kTopCount = 7;                          // Node, LoRa, WiFi, MQTT, Device, Radio, Sound
+const uint8_t kSecNode[] = {0, 1};
+const uint8_t kSecLora[] = {2, 3, 4, 5, 6, 7, 8, 9};
+const uint8_t kSecPosition[] = {17, 24, 25, 26};
+const uint8_t kSecChannels[] = {20, 21, 22, 23};
+const uint8_t kSecBluetooth[] = {27};
+const uint8_t kSecPower[] = {28, 29};
+const uint8_t kSecDevice[] = {10, 16, 18, 13, 15, 30, 31, 32};
+constexpr int kTopCount = 12;
+const uint8_t kModFields[] = {
+#if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
+    0, 1,
+#endif
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+    2, 3,
+#endif
+    4, 5};
+constexpr int kModCount = sizeof(kModFields) / sizeof(kModFields[0]);
+
+const uint8_t *secItems(int sec, int &count)
+{
+    switch (sec) {
+    case 0: count = sizeof(kSecNode); return kSecNode;
+    case 1: count = sizeof(kSecLora); return kSecLora;
+    case 2: count = sizeof(kSecPosition); return kSecPosition;
+    case 3: count = sizeof(kSecChannels); return kSecChannels;
+    case 4: count = sizeof(kSecBluetooth); return kSecBluetooth;
+    case 5: count = sizeof(kSecPower); return kSecPower;
+    default: count = sizeof(kSecDevice); return kSecDevice;
+    }
+}
 Msg g_msgs[kMaxMsgs];
 int g_msgCount = 0;         // populated slots (grows to kMaxMsgs)
 bool g_msgsDirty = false;   // ring changed since the last flash save
@@ -305,6 +429,8 @@ void ackMsg(uint32_t reqId, uint8_t status, uint8_t err)
             g_msgsDirty = true;
             if (status == MSG_FAILED)
                 playSfx(SFX_ERROR);
+            else if (status == MSG_DELIVERED)
+                playSfx(SFX_ACK);
             return;
         }
 }
@@ -388,7 +514,7 @@ int32_t g_utcOffsetMin = 0;
 // Node-list sort mode (kSortOpts value), persisted in its own one-byte file so
 // the message-file header stays format-frozen. Load/save live further down,
 // after the option table that bounds the value.
-uint8_t g_nodeSort = 0;
+uint8_t g_nodeSort = 1; // default: Last heard (kSortOpts index 1)
 uint8_t g_nodeFilter = 0; // kFilterOpts value — All / Online / LoRa / …
 const char *kUiCfgPath = "/advui_ui.bin";
 void saveUiCfg(); // defined after the option tables it persists
@@ -1208,7 +1334,7 @@ bool nodeLess(uint16_t a, uint16_t b)
             return na->last_heard > nb->last_heard;
         break;
     case 2: { // alphabetical, by the same name the row shows
-        int c = strcasecmp(nodeName(na), nodeName(nb));
+        int c = strcasecmp(nodeListName(na), nodeListName(nb));
         if (c != 0)
             return c < 0;
         break;
@@ -1238,6 +1364,22 @@ void fitWidth(lgfx::LGFXBase *g, char *s, int budget)
 {
     while (s[0] && g->textWidth(s) > budget)
         s[strlen(s) - 1] = 0;
+}
+
+int lineWidthEmotes(lgfx::LGFXBase *g, const char *s); // defined with printLineEmotes
+
+// UTF-8-safe trim for names drawn via printLineEmotes (CJK / emoji / Cyrillic).
+void fitWidthEmotes(lgfx::LGFXBase *g, char *s, int budget)
+{
+    g->setFont(&cyrFont);
+    g->setTextSize(1);
+    while (s[0] && lineWidthEmotes(g, s) > budget) {
+        int n = (int)strlen(s);
+        int i = n - 1;
+        while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80)
+            i--;
+        s[i] = 0;
+    }
 }
 
 // SNR -> 0..4 signal bars. 0 means no direct SNR (node heard only via relays).
@@ -1338,12 +1480,19 @@ struct EnumOpt {
     const char *name;
     int value;
 };
-const EnumOpt kRegionOpts[] = {{"UNSET", 0},   {"US", 1},      {"EU_433", 2}, {"EU_868", 3}, {"CN", 4},
-                               {"JP", 5},       {"ANZ", 6},     {"KR", 7},     {"TW", 8},     {"RU", 9},
-                               {"IN", 10},      {"NZ_865", 11}, {"TH", 12},    {"UA_433", 14},
-                               {"UA_868", 15},  {"KZ_433", 23}, {"KZ_863", 24}};
-const EnumOpt kPresetOpts[] = {{"LongFast", 0},  {"LongSlow", 1},  {"LongMod", 7},    {"MedSlow", 3},
-                               {"MediumFast", 4}, {"ShortSlow", 5}, {"ShortFast", 6},  {"ShortTurbo", 8}};
+const EnumOpt kRegionOpts[] = {
+    {"UNSET", 0},    {"US", 1},       {"EU_433", 2},    {"EU_868", 3},    {"CN", 4},         {"JP", 5},
+    {"ANZ", 6},      {"KR", 7},       {"TW", 8},        {"RU", 9},        {"IN", 10},        {"NZ_865", 11},
+    {"TH", 12},      {"LORA_24", 13}, {"UA_433", 14},   {"UA_868", 15},  {"MY_433", 16},    {"MY_919", 17},
+    {"SG_923", 18},  {"PH_433", 19},  {"PH_868", 20},   {"PH_915", 21},  {"ANZ_433", 22},   {"KZ_433", 23},
+    {"KZ_863", 24},  {"NP_865", 25},  {"BR_902", 26},   {"ITU1_2M", 27}, {"ITU2_2M", 28},   {"EU_866", 29},
+    {"EU_874", 30},  {"EU_917", 31},  {"EU_N_868", 32}, {"ITU3_2M", 33}, {"ITU1_70CM", 34}, {"ITU2_70CM", 35},
+    {"ITU3_70CM", 36}, {"ITU2_125CM", 37}};
+const EnumOpt kPresetOpts[] = {
+    {"LongFast", 0},   {"LongSlow", 1},   {"VeryLongSlow", 2}, {"MedSlow", 3},
+    {"MediumFast", 4}, {"ShortSlow", 5},  {"ShortFast", 6},    {"LongMod", 7},
+    {"ShortTurbo", 8}, {"LongTurbo", 9},  {"LiteFast", 10},    {"LiteSlow", 11},
+    {"NarrowFast", 12},{"NarrowSlow", 13},{"TinyFast", 14},    {"TinySlow", 15}};
 // UTC offset choices (value = minutes) with a representative city, scrolled in the picker.
 const EnumOpt kUtcOpts[] = {
     {"UTC-12", -720},           {"UTC-11 Midway", -660},      {"UTC-10 Honolulu", -600},
@@ -1462,6 +1611,7 @@ void saveUiCfg()
     f.write((uint8_t *)&b, 1);
     f.write((uint8_t *)&g_sfxMask, 2); // per-SFX enable bits (Settings → Sound)
     f.write(&g_nodeFilter, 1);         // node-list filter (All / Online / …)
+    f.write(&g_sfxVol, 1);            // master volume 0..10
     f.close();
 }
 
@@ -1478,11 +1628,19 @@ void loadUiCfg()
         g_battRest = b;
     uint16_t mask = 0;
     // Older files lack the mask bytes — keep the all-on default.
-    if (f.read((uint8_t *)&mask, 2) == 2)
+    if (f.read((uint8_t *)&mask, 2) == 2) {
         g_sfxMask = (uint16_t)(mask & kSfxMaskAll);
+        // Was "all on" under the previous SFX set (before Ack) → keep all on.
+        constexpr uint16_t kPrevAll = (uint16_t)((1u << SFX_ACK) - 1);
+        if (g_sfxMask == kPrevAll)
+            g_sfxMask = kSfxMaskAll;
+    }
     // Older files lack the filter byte — keep All.
     if (f.read(&v, 1) == 1 && v < kFilterCount)
         g_nodeFilter = v;
+    // Older files lack the volume byte — keep stock-equivalent default (4 → 0.2).
+    if (f.read(&v, 1) == 1 && v <= 10)
+        g_sfxVol = v;
     f.close();
 }
 const EnumOpt kRoleOpts2[] = {{"Client", 0},      {"Client Mute", 1}, {"Client Hidden", 8},
@@ -1494,6 +1652,27 @@ const EnumOpt kPowerOpts[] = {{"max (region)", 0}, {"2 dBm", 2},   {"5 dBm", 5},
 const EnumOpt kRebroadOpts[] = {{"All", 0},        {"All skip decode", 1}, {"Local only", 2},
                                 {"Known only", 3}, {"Core ports only", 5}, {"None", 4}};
 const EnumOpt kGpsOpts[] = {{"On", 1}, {"Off", 0}}; // config.position.gps_mode ENABLED / DISABLED
+const EnumOpt kSlotOpts[] = {
+    {"Auto", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"5", 5}, {"6", 6}, {"7", 7}, {"8", 8}, {"9", 9},
+    {"10", 10}, {"11", 11}, {"12", 12}, {"13", 13}, {"14", 14}, {"15", 15}, {"16", 16}, {"17", 17},
+    {"18", 18}, {"19", 19}, {"20", 20}, {"21", 21}, {"22", 22}, {"23", 23}, {"24", 24}, {"25", 25},
+    {"26", 26}, {"27", 27}, {"28", 28}, {"29", 29}, {"30", 30}, {"31", 31}, {"32", 32}, {"33", 33},
+    {"34", 34}, {"35", 35}, {"36", 36}, {"37", 37}, {"38", 38}, {"39", 39}, {"40", 40}, {"41", 41},
+    {"42", 42}, {"43", 43}, {"44", 44}, {"45", 45}, {"46", 46}, {"47", 47}, {"48", 48}, {"49", 49},
+    {"50", 50}, {"51", 51}, {"52", 52}, {"53", 53}, {"54", 54}, {"55", 55}, {"56", 56}, {"57", 57},
+    {"58", 58}, {"59", 59}, {"60", 60}, {"61", 61}, {"62", 62}, {"63", 63}, {"64", 64}, {"65", 65},
+    {"66", 66}, {"67", 67}, {"68", 68}, {"69", 69}, {"70", 70}, {"71", 71}, {"72", 72}, {"73", 73},
+    {"74", 74}, {"75", 75}, {"76", 76}, {"77", 77}, {"78", 78}, {"79", 79}, {"80", 80}};
+const EnumOpt kOnOffOpts[] = {{"On", 1}, {"Off", 0}};
+const EnumOpt kPosBcastOpts[] = {{"Default (15m)", 0}, {"30 s", 30}, {"1 min", 60}, {"5 min", 300},
+                                 {"15 min", 900}, {"1 hour", 3600}, {"Disabled", (int)UINT32_MAX}};
+const EnumOpt kGpsUpdateOpts[] = {{"Default (30s)", 0}, {"30 s", 30}, {"1 min", 60}, {"5 min", 300},
+                                  {"15 min", 900}, {"1 hour", 3600}};
+const EnumOpt kWaitBtOpts[] = {{"Never", 0}, {"30 s", 30}, {"1 min", 60}, {"2 min", 120},
+                               {"5 min", 300}, {"10 min", 600}};
+const EnumOpt kBuzzerOpts[] = {{"All", 0}, {"Disabled", 1}, {"Notifications", 2}, {"System", 3}, {"DirectMsg", 4}};
+const EnumOpt kNodeInfoOpts[] = {{"Default", 0}, {"1 min", 60}, {"5 min", 300}, {"15 min", 900},
+                                 {"1 hour", 3600}, {"3 hours", 10800}};
 constexpr int kRegionCount = sizeof(kRegionOpts) / sizeof(kRegionOpts[0]);
 constexpr int kPresetCount = sizeof(kPresetOpts) / sizeof(kPresetOpts[0]);
 constexpr int kUtcCount = sizeof(kUtcOpts) / sizeof(kUtcOpts[0]);
@@ -1504,6 +1683,13 @@ constexpr int kHopCount = sizeof(kHopOpts) / sizeof(kHopOpts[0]);
 constexpr int kPowerCount = sizeof(kPowerOpts) / sizeof(kPowerOpts[0]);
 constexpr int kRebroadCount = sizeof(kRebroadOpts) / sizeof(kRebroadOpts[0]);
 constexpr int kGpsCount = sizeof(kGpsOpts) / sizeof(kGpsOpts[0]);
+constexpr int kSlotCount = sizeof(kSlotOpts) / sizeof(kSlotOpts[0]);
+constexpr int kOnOffCount = sizeof(kOnOffOpts) / sizeof(kOnOffOpts[0]);
+constexpr int kPosBcastCount = sizeof(kPosBcastOpts) / sizeof(kPosBcastOpts[0]);
+constexpr int kGpsUpdateCount = sizeof(kGpsUpdateOpts) / sizeof(kGpsUpdateOpts[0]);
+constexpr int kWaitBtCount = sizeof(kWaitBtOpts) / sizeof(kWaitBtOpts[0]);
+constexpr int kBuzzerCount = sizeof(kBuzzerOpts) / sizeof(kBuzzerOpts[0]);
+constexpr int kNodeInfoCount = sizeof(kNodeInfoOpts) / sizeof(kNodeInfoOpts[0]);
 
 // The settings list-pickers, keyed by pickTarget.
 struct PickList {
@@ -1534,6 +1720,13 @@ PickList pickListFor(int target)
     case 7: return {kPowerOpts, kPowerCount, "TX power"};
     case 8: return {kRebroadOpts, kRebroadCount, "Rebroadcast"};
     case 9: return {kGpsOpts, kGpsCount, "GPS"};
+    case 11: return {kSlotOpts, kSlotCount, "Channel slot"};
+    case 12: return {kPosBcastOpts, kPosBcastCount, "Position broadcast"};
+    case 13: return {kGpsUpdateOpts, kGpsUpdateCount, "GPS update"};
+    case 14: return {kWaitBtOpts, kWaitBtCount, "Wait Bluetooth"};
+    case 15: return {kBuzzerOpts, kBuzzerCount, "Buzzer"};
+    case 16: return {kNodeInfoOpts, kNodeInfoCount, "NodeInfo interval"};
+    case 17: return {kOnOffOpts, kOnOffCount, "On / Off"};
     default: return {kRadioOpts, kRadioCount, "Radio"};
     }
 }
@@ -1554,14 +1747,10 @@ struct NetField {
     bool isBool;
 };
 const NetField kWifiFields[] = {{"WiFi on (turns BT off)", true}, {"Network name", false}, {"Password", false}};
-// Uplink/downlink live on the CHANNEL, not the module — but MQTT is dead without
-// them (the engine's thread shuts itself down for good unless some channel opts
-// in), and the stock menu that carried these toggles is compiled out here. So
-// they belong on this page: without them MQTT simply cannot be set up on-device.
 const NetField kMqttFields[] = {{"MQTT on", true},        {"Server", false},      {"Username", false},
                                 {"Password", false},      {"Root topic", false},  {"Encryption", true},
-                                {"TLS", true},            {"Uplink (send)", true}, {"Downlink (receive)", true}};
-int netFieldCount(int page) { return page == 0 ? 3 : 9; }
+                                {"TLS", true}};
+int netFieldCount(int page) { return page == 0 ? 3 : 7; }
 const NetField *netFields(int page) { return page == 0 ? kWifiFields : kMqttFields; }
 
 bool netGetBool(int page, int i)
@@ -1574,9 +1763,7 @@ bool netGetBool(int page, int i)
         return moduleConfig.mqtt.encryption_enabled;
     if (i == 6)
         return moduleConfig.mqtt.tls_enabled;
-    // 7/8: primary channel's MQTT opt-in
-    meshtastic_Channel ch = channels.getByIndex(0);
-    return i == 7 ? ch.settings.uplink_enabled : ch.settings.downlink_enabled;
+    return false;
 }
 void netSetBool(int page, int i, bool v)
 {
@@ -1588,17 +1775,6 @@ void netSetBool(int page, int i, bool v)
         moduleConfig.mqtt.encryption_enabled = v;
     else if (i == 6)
         moduleConfig.mqtt.tls_enabled = v;
-    else { // channel flags: written through the channel API, not moduleConfig
-        meshtastic_Channel ch = channels.getByIndex(0);
-        if (i == 7)
-            ch.settings.uplink_enabled = v;
-        else
-            ch.settings.downlink_enabled = v;
-        channels.setChannel(ch);
-        channels.onConfigChanged();
-        if (nodeDB)
-            nodeDB->saveToDisk(SEGMENT_CHANNELS);
-    }
 }
 const char *netGetText(int page, int i)
 {
@@ -1644,7 +1820,7 @@ unsigned editMax(int t)
         netTextDecode(t, p, i);
         return netTextMax(p, i);
     }
-    return t == 1 ? 4 : t == 2 ? 9 : t == 3 ? 11 : t == 4 ? 5 : 24;
+    return t == 1 ? 4 : t == 2 ? 9 : t == 3 ? 11 : t == 4 ? 5 : t == 5 ? 44 : 24;
 }
 const char *editTitle(int t)
 {
@@ -1657,6 +1833,7 @@ const char *editTitle(int t)
            : t == 2 ? "Set frequency (MHz)"
            : t == 3 ? "Set channel name"
            : t == 4 ? "Set clock (HH:MM local)"
+           : t == 5 ? "Set channel PSK"
                     : "Set long name";
 }
 
@@ -1752,19 +1929,16 @@ void drawNodeRow(lgfx::LGFXBase *g, const meshtastic_NodeInfoLite *n, int y, boo
     }
 
     bool fav = isFav(n);
-    char nm[28];
-    const char *name = nodeName(n);
+    char nm[40];
+    const char *name = nodeListName(n);
     if (name[0])
         snprintf(nm, sizeof(nm), "%s", name);
     else
         snprintf(nm, sizeof(nm), "!%08x", (unsigned)n->num);
 
-    g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
-    g->setTextSize(1);
-    fitWidth(g, nm, xBars - 6 - nameX);
-    g->setTextColor(fav ? 0xFFE0 : 0xFFFF); // favourite = yellow
-    g->setCursor(nameX, y + 2);
-    g->print(nm);
+    // Same Unicode path as chat text — FreeSans has no CJK glyphs.
+    fitWidthEmotes(g, nm, xBars - 6 - nameX);
+    printLineEmotes(g, nameX, y + 1, nm, fav ? 0xFFE0 : 0xFFFF, 1);
 }
 
 void drawFooter(lgfx::LGFXBase *g, const char *hint, uint16_t color = 0x630c)
@@ -2046,86 +2220,20 @@ void translitFeed(char *buf, uint8_t &len, size_t cap, char raw, char &pending)
     }
 }
 
-struct ImeEntry {
-    const char *key;
-    const char *cand[6];
-};
-
 constexpr int kImeRawCap = 24;
-constexpr int kImeMaxCand = 6;
+constexpr int kImePageSize = 3;  // digits 1-3 pick; [ ] turn pages (arrows need Fn on ADV)
+constexpr int kImeMaxCand = 96;  // UI cap on candidates loaded from Entry::chars
 char g_imeRaw[kImeRawCap] = {0};       // typed latin sequence (pinyin or shuangpin code)
 char g_imeResolved[kImeRawCap] = {0};  // shuangpin -> pinyin decode (empty for full pinyin)
-const char *g_imeCand[kImeMaxCand] = {nullptr};
+const char *g_imeChars = nullptr;      // Entry::chars (concatenated UTF-8 Hanzi)
 uint8_t g_imeCandCount = 0;
 uint8_t g_imeSel = 0;
-
-const ImeEntry kImeLexicon[] = {
-    {"ni", {"你", "呢", "尼", "泥", "拟", nullptr}},
-    {"hao", {"好", "号", "浩", "毫", "豪", nullptr}},
-    {"ma", {"吗", "妈", "马", "嘛", "麻", nullptr}},
-    {"wo", {"我", "握", "窝", "卧", nullptr, nullptr}},
-    {"men", {"们", "门", "闷", nullptr, nullptr, nullptr}},
-    {"de", {"的", "得", "德", nullptr, nullptr, nullptr}},
-    {"le", {"了", "乐", "勒", nullptr, nullptr, nullptr}},
-    {"bu", {"不", "步", "布", "部", nullptr, nullptr}},
-    {"shi", {"是", "时", "事", "市", "试", nullptr}},
-    {"zai", {"在", "再", "载", "灾", nullptr, nullptr}},
-    {"you", {"有", "又", "友", "右", "由", nullptr}},
-    {"ren", {"人", "认", "仁", "忍", nullptr, nullptr}},
-    {"ta", {"他", "她", "它", "塔", nullptr, nullptr}},
-    {"zhong", {"中", "钟", "种", "重", nullptr, nullptr}},
-    {"guo", {"国", "过", "果", "锅", nullptr, nullptr}},
-    {"zhongguo", {"中国", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"wen", {"文", "问", "闻", "稳", nullptr, nullptr}},
-    {"hua", {"话", "华", "化", "花", nullptr, nullptr}},
-    {"zhongwen", {"中文", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"pin", {"拼", "频", "品", "贫", nullptr, nullptr}},
-    {"yin", {"音", "因", "银", "引", nullptr, nullptr}},
-    {"shuang", {"双", "爽", "霜", nullptr, nullptr, nullptr}},
-    {"shu", {"输", "书", "数", "属", nullptr, nullptr}},
-    {"ru", {"入", "如", "乳", "儒", nullptr, nullptr}},
-    {"fa", {"法", "发", "罚", "乏", nullptr, nullptr}},
-    {"jie", {"接", "解", "节", "界", "街", nullptr}},
-    {"rufa", {"入法", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"ceshi", {"测试", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"xin", {"新", "心", "信", "欣", nullptr, nullptr}},
-    {"xi", {"系", "西", "喜", "细", nullptr, nullptr}},
-    {"tong", {"同", "通", "统", "铜", nullptr, nullptr}},
-    {"xitong", {"系统", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"xiao", {"小", "笑", "晓", "校", nullptr, nullptr}},
-    {"he", {"和", "合", "河", "何", "喝", nullptr}},
-    {"xiaohe", {"小鹤", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"zi", {"字", "自", "子", "资", nullptr, nullptr}},
-    {"ran", {"然", "燃", "染", nullptr, nullptr, nullptr}},
-    {"ziran", {"自然", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"wang", {"网", "王", "往", "望", nullptr, nullptr}},
-    {"luo", {"络", "罗", "落", "洛", nullptr, nullptr}},
-    {"wangluo", {"网络", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"meshtastic", {"Meshtastic", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"nihao", {"你好", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"zaijian", {"再见", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"xiexie", {"谢谢", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"dui", {"对", "队", "堆", "兑", nullptr, nullptr}},
-    {"cuo", {"错", "措", "挫", nullptr, nullptr, nullptr}},
-    {"duibuqi", {"对不起", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"qing", {"请", "情", "青", "晴", nullptr, nullptr}},
-    {"qingwen", {"请问", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"jin", {"进", "近", "今", "金", nullptr, nullptr}},
-    {"tian", {"天", "田", "填", "甜", nullptr, nullptr}},
-    {"jintian", {"今天", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"ming", {"明", "名", "鸣", "命", nullptr, nullptr}},
-    {"tianqi", {"天气", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"xing", {"行", "性", "型", "星", "兴", nullptr}},
-    {"xingming", {"姓名", nullptr, nullptr, nullptr, nullptr, nullptr}},
-    {"she", {"设", "社", "射", "舍", nullptr, nullptr}},
-    {"zhi", {"置", "之", "知", "只", "支", nullptr}},
-    {"shezhi", {"设置", nullptr, nullptr, nullptr, nullptr, nullptr}},
-};
+size_t g_imeMatchLen = 0; // length of lexicon key matched (for leftover syllables)
 
 const char *spInitial(char c)
 {
     switch (c) {
-    case 'o': return "";   // zero initial
+    case 'o': return ""; // zero initial
     case 'v': return "zh";
     case 'i': return "ch";
     case 'u': return "sh";
@@ -2153,9 +2261,21 @@ const char *spInitial(char c)
     }
 }
 
-const char *spFinal(char c)
+bool spIniEq(const char *ini, const char *s) { return ini && s && !strcmp(ini, s); }
+
+bool spIniIn(const char *ini, const char *const *list)
 {
-    switch (c) {
+    for (int i = 0; list[i]; i++)
+        if (spIniEq(ini, list[i]))
+            return true;
+    return false;
+}
+
+// Xiaohe dual-final groups: pick by Mandarin phonotactics (which initial takes which).
+const char *spPickFinal(const char *ini, char key)
+{
+    // Single-final keys
+    switch (key) {
     case 'a': return "a";
     case 'b': return "in";
     case 'c': return "ao";
@@ -2166,33 +2286,79 @@ const char *spFinal(char c)
     case 'h': return "ang";
     case 'i': return "i";
     case 'j': return "an";
-    case 'k': return "ing";
-    case 'l': return "iang";
     case 'm': return "ian";
     case 'n': return "iao";
-    case 'o': return "uo";
     case 'p': return "ie";
     case 'q': return "iu";
-    case 'r': return "uan";
-    case 's': return "ong";
-    case 't': return "ue";
+    case 'r': return "uan"; // üan after j/q/x/y is still spelled uan
     case 'u': return "u";
-    case 'v': return "ui";
     case 'w': return "ei";
-    case 'x': return "ia";
-    case 'y': return "un";
+    case 'y': return "un"; // ün after j/q/x/y is still spelled un
     case 'z': return "ou";
-    default: return nullptr;
+    default: break;
     }
+
+    static const char *const bpmf[] = {"b", "p", "m", "f", nullptr};
+    static const char *const gkh[] = {"g", "k", "h", nullptr};
+    static const char *const jqx[] = {"j", "q", "x", nullptr};
+    static const char *const zcs[] = {"z", "c", "s", "zh", "ch", "sh", "r", nullptr};
+    static const char *const nl[] = {"n", "l", nullptr};
+    static const char *const dl[] = {"d", "l", nullptr};
+
+    // Dual-final Xiaohe keys
+    switch (key) {
+    case 'k': // ing / uai
+        if (spIniIn(ini, gkh) || spIniIn(ini, zcs))
+            return "uai";
+        return "ing";
+    case 'l': // iang / uang
+        if (spIniIn(ini, gkh) || spIniEq(ini, "zh") || spIniEq(ini, "ch") || spIniEq(ini, "sh"))
+            return "uang";
+        return "iang";
+    case 'o': // o / uo
+        if (!ini[0] || spIniIn(ini, bpmf))
+            return "o";
+        return "uo";
+    case 'v': // ui / ü(v) — ü only after n/l in ASCII pinyin (nv/lv)
+        if (spIniIn(ini, nl))
+            return "v";
+        return "ui";
+    case 's': // ong / iong
+        if (spIniIn(ini, jqx) || spIniEq(ini, "y"))
+            return "iong";
+        return "ong";
+    case 'x': // ia / ua
+        if (spIniIn(ini, jqx) || spIniIn(ini, dl) || spIniEq(ini, "n"))
+            return "ia";
+        return "ua";
+    case 't': // ue / üe(ve) — ve after n/l; ue after j/q/x/y
+        if (spIniIn(ini, nl))
+            return "ve";
+        return "ue";
+    default:
+        return nullptr;
+    }
+}
+
+void spCombine(const char *ini, const char *fin, char *out, size_t cap)
+{
+    // y + iong → yong (not yiong)
+    if (spIniEq(ini, "y") && !strcmp(fin, "iong")) {
+        snprintf(out, cap, "yong");
+        return;
+    }
+    snprintf(out, cap, "%s%s", ini, fin);
 }
 
 bool decodeShuangpinPair(char a, char b, char *out, size_t cap)
 {
     const char *ini = spInitial(a);
-    const char *fin = spFinal(b);
-    if (!ini || !fin)
+    if (!ini)
         return false;
-    snprintf(out, cap, "%s%s", ini, fin);
+    const char *fin = spPickFinal(ini, b);
+    if (!fin)
+        return false;
+    spCombine(ini, fin, out, cap);
     return true;
 }
 
@@ -2214,20 +2380,14 @@ bool decodeShuangpin(const char *raw, char *out, size_t cap)
     return true;
 }
 
-const ImeEntry *imeFind(const char *key)
-{
-    for (size_t i = 0; i < sizeof(kImeLexicon) / sizeof(kImeLexicon[0]); i++)
-        if (strcmp(kImeLexicon[i].key, key) == 0)
-            return &kImeLexicon[i];
-    return nullptr;
-}
-
 void imeReset()
 {
     g_imeRaw[0] = 0;
     g_imeResolved[0] = 0;
+    g_imeChars = nullptr;
     g_imeCandCount = 0;
     g_imeSel = 0;
+    g_imeMatchLen = 0;
 }
 
 bool imeHasRaw()
@@ -2235,27 +2395,73 @@ bool imeHasRaw()
     return g_imeRaw[0] != 0;
 }
 
+bool imeCopyCand(uint8_t idx, char *out, size_t cap)
+{
+    if (!g_imeChars || idx >= g_imeCandCount || !out || cap < 2)
+        return false;
+    const char *p = ime::utf8At(g_imeChars, idx);
+    if (!p)
+        return false;
+    size_t nb = ime::utf8CharBytes(p);
+    if (!nb || nb + 1 > cap)
+        return false;
+    memcpy(out, p, nb);
+    out[nb] = 0;
+    return true;
+}
+
+void imeLoadHit(const ime::Entry *hit, size_t matchLen)
+{
+    g_imeChars = nullptr;
+    g_imeCandCount = 0;
+    g_imeSel = 0;
+    g_imeMatchLen = matchLen;
+    if (!hit || !hit->chars || !hit->chars[0])
+        return;
+    g_imeChars = hit->chars;
+    size_t n = ime::utf8Count(hit->chars);
+    if (n > (size_t)kImeMaxCand)
+        n = (size_t)kImeMaxCand;
+    g_imeCandCount = (uint8_t)n;
+}
+
 void imeRefresh()
 {
+    g_imeChars = nullptr;
     g_imeCandCount = 0;
     g_imeSel = 0;
     g_imeResolved[0] = 0;
+    g_imeMatchLen = 0;
     if (!imeHasRaw())
         return;
 
+    // Strip apostrophe syllable breaks used in full pinyin ("wan'hui").
     char key[kImeRawCap];
-    snprintf(key, sizeof(key), "%s", g_imeRaw);
+    size_t o = 0;
+    for (size_t i = 0; g_imeRaw[i] && o + 1 < sizeof(key); i++) {
+        if (g_imeRaw[i] == '\'')
+            continue;
+        key[o++] = g_imeRaw[i];
+    }
+    key[o] = 0;
+
     if (g_inputMode == INPUT_SP && decodeShuangpin(g_imeRaw, g_imeResolved, sizeof(g_imeResolved)))
         snprintf(key, sizeof(key), "%s", g_imeResolved);
 
-    const ImeEntry *hit = imeFind(key);
-    if (!hit && g_inputMode == INPUT_SP)
-        hit = imeFind(g_imeRaw); // allow direct full pinyin even in SP mode
-    if (!hit)
-        return;
-
-    for (int i = 0; i < kImeMaxCand && hit->cand[i]; i++)
-        g_imeCand[g_imeCandCount++] = hit->cand[i];
+    size_t matchLen = 0;
+    const ime::Entry *hit = ime::findExact(key);
+    if (hit)
+        matchLen = strlen(key);
+    else
+        hit = ime::findLongestPrefix(key, &matchLen);
+    if (!hit && g_inputMode == INPUT_SP) {
+        hit = ime::findExact(g_imeRaw);
+        if (hit)
+            matchLen = strlen(g_imeRaw);
+        else
+            hit = ime::findLongestPrefix(g_imeRaw, &matchLen);
+    }
+    imeLoadHit(hit, matchLen);
 }
 
 bool inputAsciiLetter(char c)
@@ -2306,36 +2512,78 @@ bool imeCommit(char *buf, uint8_t &len, size_t cap, size_t limit = 0)
 {
     if (!imeHasRaw())
         return false;
+    char candBuf[8];
     const char *out = nullptr;
-    if (g_imeCandCount)
-        out = g_imeCand[g_imeSel < g_imeCandCount ? g_imeSel : 0];
+    if (g_imeCandCount && imeCopyCand(g_imeSel < g_imeCandCount ? g_imeSel : 0, candBuf, sizeof(candBuf)))
+        out = candBuf;
     else if (g_inputMode == INPUT_SP && g_imeResolved[0])
         out = g_imeResolved; // no hit: commit decoded full-pinyin text
     else
         out = g_imeRaw; // fallback: keep what was typed
 
+    // Keep leftover syllables after a prefix match ("wanhui" -> 完 + leave "hui").
+    char rem[kImeRawCap];
+    rem[0] = 0;
+    if (g_imeCandCount && g_imeMatchLen > 0) {
+        if (g_inputMode == INPUT_PY && strchr(g_imeRaw, '\'')) {
+            size_t kept = 0, seen = 0;
+            for (size_t i = 0; g_imeRaw[i]; i++) {
+                if (g_imeRaw[i] == '\'')
+                    continue;
+                seen++;
+                if (seen == g_imeMatchLen) {
+                    kept = i + 1;
+                    break;
+                }
+            }
+            while (g_imeRaw[kept] == '\'')
+                kept++;
+            snprintf(rem, sizeof(rem), "%s", g_imeRaw + kept);
+        } else {
+            const char *src = (g_inputMode == INPUT_SP && g_imeResolved[0]) ? g_imeResolved : g_imeRaw;
+            if (g_imeMatchLen < strlen(src))
+                snprintf(rem, sizeof(rem), "%s", src + g_imeMatchLen);
+        }
+    }
+
     bool ok = appendTextWithLimit(buf, len, cap, out, limit);
-    if (ok)
+    if (ok) {
         imeReset();
+        if (rem[0]) {
+            snprintf(g_imeRaw, sizeof(g_imeRaw), "%s", rem);
+            imeRefresh();
+        }
+    }
     return ok;
 }
 
 bool imePickDigit(uint8_t d, char *buf, uint8_t &len, size_t cap, size_t limit = 0)
 {
-    if (d >= g_imeCandCount)
+    // d is 0..2 from keys 1-3; pick relative to the current page.
+    if (!g_imeCandCount || d >= kImePageSize)
         return false;
-    g_imeSel = d;
+    uint8_t pageBase = (uint8_t)((g_imeSel / kImePageSize) * kImePageSize);
+    uint8_t idx = (uint8_t)(pageBase + d);
+    if (idx >= g_imeCandCount)
+        return false;
+    g_imeSel = idx;
     return imeCommit(buf, len, cap, limit);
 }
 
-void imeMove(int delta)
+void imePage(int delta)
 {
-    if (!g_imeCandCount)
+    if (!g_imeCandCount || g_imeCandCount <= kImePageSize)
         return;
-    int next = (int)g_imeSel + delta;
-    while (next < 0)
-        next += g_imeCandCount;
-    g_imeSel = (uint8_t)(next % g_imeCandCount);
+    int pages = (g_imeCandCount + kImePageSize - 1) / kImePageSize;
+    int page = (int)(g_imeSel / kImePageSize) + delta;
+    while (page < 0)
+        page += pages;
+    page %= pages;
+    int slot = (int)(g_imeSel % kImePageSize);
+    int idx = page * kImePageSize + slot;
+    if (idx >= (int)g_imeCandCount)
+        idx = page * kImePageSize; // last page may be short
+    g_imeSel = (uint8_t)idx;
 }
 
 void imePreview(char *out, size_t cap)
@@ -2358,21 +2606,27 @@ void imePreview(char *out, size_t cap)
     size_t used = strlen(out);
     if (used + 1 < cap)
         snprintf(out + used, cap - used, ":");
-    int show = g_imeCandCount < 3 ? g_imeCandCount : 3;
+    // One page = kImePageSize candidates; mark selection with * ( [ ] are page keys ).
+    int pageBase = (g_imeSel / kImePageSize) * kImePageSize;
+    int remain = (int)g_imeCandCount - pageBase;
+    int show = remain < kImePageSize ? remain : kImePageSize;
     for (int i = 0; i < show; i++) {
+        int idx = pageBase + i;
+        char cb[8];
+        if (!imeCopyCand((uint8_t)idx, cb, sizeof(cb)))
+            break;
         used = strlen(out);
         if (used + 1 < cap)
-            snprintf(out + used, cap - used, "%s%s%s", i ? "/" : "", i == g_imeSel ? "[" : "", g_imeCand[i]);
-        if (i == g_imeSel) {
-            used = strlen(out);
-            if (used + 1 < cap)
-                snprintf(out + used, cap - used, "]");
-        }
+            snprintf(out + used, cap - used, "%s%d%s%s", i ? " " : "", i + 1, idx == g_imeSel ? "*" : "", cb);
     }
-    if (g_imeCandCount > 3) {
+    if (pageBase + show < (int)g_imeCandCount) {
         used = strlen(out);
         if (used + 1 < cap)
-            snprintf(out + used, cap - used, "...");
+            snprintf(out + used, cap - used, ">]");
+    } else if (pageBase > 0) {
+        used = strlen(out);
+        if (used + 1 < cap)
+            snprintf(out + used, cap - used, "<[");
     }
 }
 
@@ -2529,7 +2783,7 @@ int lineWidthEmotes(lgfx::LGFXBase *g, const char *s)
 // returns the x after the last glyph (for multi-colour spans on one line).
 // emojiDy nudges the bitmaps down to sit on the text's visual band (the 9x15 font
 // keeps ~3px of ascender space, so a 16px emoji rides high without it).
-int printLineEmotes(lgfx::LGFXBase *g, int x, int y, const char *s, uint16_t color, int emojiDy = 0)
+int printLineEmotes(lgfx::LGFXBase *g, int x, int y, const char *s, uint16_t color, int emojiDy)
 {
     g->setFont(&cyrFont);
     g->setTextSize(1);
@@ -2633,6 +2887,171 @@ void shortNameOf(uint32_t num, char *out, size_t cap)
     snprintf(out, cap, "%04x", (unsigned)(num & 0xFFFF));
 }
 
+// --- Traceroute (Node info → T) -------------------------------------------------
+// Self-contained UI client: we send TRACEROUTE_APP ourselves (local radio or
+// companion BLE) and format the RouteDiscovery reply. Stock TraceRouteModule
+// still runs on the mesh for hop bookkeeping; we don't use its OLED frames.
+enum TraceUi : uint8_t { TRACE_IDLE = 0, TRACE_WAIT, TRACE_DONE, TRACE_ERR };
+constexpr uint32_t kTraceTimeoutMs = 45000;
+uint8_t g_traceState = TRACE_IDLE;
+uint32_t g_traceTarget = 0;
+uint32_t g_tracePktId = 0;
+uint32_t g_traceStartMs = 0;
+char g_traceWho[24] = {0};     // target label for the header
+char g_traceResult[400] = {0}; // multi-line route text
+
+void traceNameOf(uint32_t num, char *out, size_t cap)
+{
+    if (!num || num == NODENUM_BROADCAST) {
+        snprintf(out, cap, "?");
+        return;
+    }
+    shortNameOf(num, out, cap);
+}
+
+void appendTraceHop(char *out, size_t cap, uint32_t num, float snr, bool haveSnr)
+{
+    char name[16];
+    traceNameOf(num, name, sizeof(name));
+    size_t used = strlen(out);
+    if (cap <= used)
+        return;
+    if (haveSnr && snr != 0.0f)
+        snprintf(out + used, cap - used, " > %s(%.1fdB)", name, (double)snr);
+    else
+        snprintf(out + used, cap - used, " > %s", name);
+}
+
+void formatTraceResult(const meshtastic_RouteDiscovery *r, uint32_t target, char *out, size_t cap)
+{
+    out[0] = 0;
+    uint32_t me = myNodeNum();
+    char meName[16], tgtName[16];
+    traceNameOf(me, meName, sizeof(meName));
+    traceNameOf(target, tgtName, sizeof(tgtName));
+
+    snprintf(out, cap, "%s", meName);
+    if (r->route_count > 0) {
+        for (uint8_t i = 0; i < r->route_count; i++) {
+            bool hs = i < r->snr_towards_count && r->snr_towards[i] != INT8_MIN;
+            float snr = hs ? (float)r->snr_towards[i] / 4.0f : 0.0f;
+            appendTraceHop(out, cap, r->route[i], snr, hs);
+        }
+        bool hs = r->snr_towards_count > 0 && r->snr_towards[r->snr_towards_count - 1] != INT8_MIN;
+        float snr = hs ? (float)r->snr_towards[r->snr_towards_count - 1] / 4.0f : 0.0f;
+        appendTraceHop(out, cap, target, snr, hs);
+    } else {
+        bool hs = r->snr_towards_count > 0 && r->snr_towards[0] != INT8_MIN;
+        float snr = hs ? (float)r->snr_towards[0] / 4.0f : 0.0f;
+        appendTraceHop(out, cap, target, snr, hs);
+    }
+
+    size_t used = strlen(out);
+    if (used + 1 < cap) {
+        out[used++] = '\n';
+        out[used] = 0;
+    }
+
+    snprintf(out + used, cap - used, "%s", tgtName);
+    if (r->route_back_count > 0) {
+        for (int8_t i = (int8_t)r->route_back_count - 1; i >= 0; i--) {
+            bool hs = i < (int)r->snr_back_count && r->snr_back[i] != INT8_MIN;
+            float snr = hs ? (float)r->snr_back[i] / 4.0f : 0.0f;
+            appendTraceHop(out, cap, r->route_back[i], snr, hs);
+        }
+        bool hs = r->snr_back_count > 0 && r->snr_back[r->snr_back_count - 1] != INT8_MIN;
+        float snr = hs ? (float)r->snr_back[r->snr_back_count - 1] / 4.0f : 0.0f;
+        appendTraceHop(out, cap, me, snr, hs);
+    } else {
+        bool hs = r->snr_back_count > 0 && r->snr_back[0] != INT8_MIN;
+        float snr = hs ? (float)r->snr_back[0] / 4.0f : 0.0f;
+        appendTraceHop(out, cap, me, snr, hs);
+    }
+}
+
+void finishTraceFail(const char *why)
+{
+    g_traceState = TRACE_ERR;
+    snprintf(g_traceResult, sizeof(g_traceResult), "%s", why);
+    playSfx(SFX_ERROR);
+}
+
+void finishTraceOk(const meshtastic_RouteDiscovery *r)
+{
+    formatTraceResult(r, g_traceTarget, g_traceResult, sizeof(g_traceResult));
+    g_traceState = TRACE_DONE;
+    playSfx(SFX_CONFIRM);
+}
+
+void handleTracePacket(const meshtastic_MeshPacket &p)
+{
+    if (g_traceState != TRACE_WAIT)
+        return;
+    if (p.decoded.portnum != meshtastic_PortNum_TRACEROUTE_APP)
+        return;
+    if (!p.decoded.request_id)
+        return;
+    if (g_tracePktId && p.decoded.request_id != g_tracePktId)
+        return;
+
+    meshtastic_RouteDiscovery r = meshtastic_RouteDiscovery_init_zero;
+    if (!pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_RouteDiscovery_msg, &r)) {
+        finishTraceFail("Bad reply");
+        return;
+    }
+    finishTraceOk(&r);
+}
+
+void handleTraceRoutingFail(uint32_t reqId, uint8_t err)
+{
+    if (g_traceState != TRACE_WAIT || !g_tracePktId || reqId != g_tracePktId)
+        return;
+    char why[40];
+    snprintf(why, sizeof(why), "Failed: %s", errName(err));
+    finishTraceFail(why);
+}
+
+uint32_t sendTracePacket(uint32_t to)
+{
+    meshtastic_RouteDiscovery req = meshtastic_RouteDiscovery_init_zero;
+    if (g_radioCompanion) {
+        if (g_linkState != BLE_CONNECTED)
+            return 0;
+        meshtastic_ToRadio t = meshtastic_ToRadio_init_default;
+        t.which_payload_variant = meshtastic_ToRadio_packet_tag;
+        meshtastic_MeshPacket &p = t.packet;
+        p.id = (uint32_t)esp_random();
+        if (!p.id)
+            p.id = 1;
+        p.to = to;
+        p.want_ack = true;
+        p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p.decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+        p.decoded.want_response = true;
+        p.decoded.payload.size =
+            pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
+        uint8_t buf[320];
+        size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &t);
+        if (!len || !bleQueueToRadio(buf, (uint16_t)len))
+            return 0;
+        return p.id;
+    }
+    if (!router || !service)
+        return 0;
+    meshtastic_MeshPacket *p = router->allocForSending();
+    if (!p)
+        return 0;
+    p->to = to;
+    p->want_ack = true;
+    p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
+    p->decoded.want_response = true;
+    p->decoded.payload.size =
+        pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), &meshtastic_RouteDiscovery_msg, &req);
+    uint32_t id = p->id;
+    service->sendToMesh(p, RX_SRC_USER);
+    return id;
+}
+
 } // namespace
 
 AdvUI::AdvUI() : concurrency::OSThread("advui") {}
@@ -2713,6 +3132,7 @@ void AdvUI::initHardware()
 
     loadRadioCfg();
     loadUiCfg();
+    applySfxGain(); // honour persisted master volume before the boot chime
     kb.begin();
     kbMissing = !kb.present(); // classic Cardputer / dead controller -> notice screen
     if (!kbMissing)
@@ -2826,7 +3246,14 @@ void AdvUI::handleFromRadio(const meshtastic_FromRadio &fr)
         if (ok && routing.which_variant == meshtastic_Routing_error_reason_tag) {
             bool delivered = routing.error_reason == meshtastic_Routing_Error_NONE;
             ackMsg(p.decoded.request_id, delivered ? MSG_DELIVERED : MSG_FAILED, (uint8_t)routing.error_reason);
+            if (!delivered)
+                handleTraceRoutingFail(p.decoded.request_id, (uint8_t)routing.error_reason);
         }
+        return;
+    }
+
+    if (p.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP) {
+        handleTracePacket(p);
         return;
     }
 
@@ -2877,7 +3304,7 @@ void AdvUI::handleFromRadio(const meshtastic_FromRadio &fr)
             flashLed(0, 20, 90);
 #endif
 #ifdef HAS_I2S
-        // Distinct tones: bright ascending for favourites, softer two-note for everyone else.
+        // Stock Mesh Kit ringtone; favourites get a bright lead-in first.
         playSfx(fav ? SFX_FAV : SFX_MSG);
 #endif
     }
@@ -3122,12 +3549,8 @@ void AdvUI::drawChannelRow(int chIdx, int y)
     }
     char nm[24];
     snprintf(nm, sizeof(nm), "#%s", chanName(chIdx));
-    g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
-    g->setTextSize(1);
-    fitWidth(g, nm, 232 - nameX);
-    g->setTextColor(chanFav(chIdx) ? 0xFFE0 : 0x07FF); // favourite = yellow, else cyan
-    g->setCursor(nameX, y + 2);
-    g->print(nm);
+    fitWidthEmotes(g, nm, 232 - nameX);
+    printLineEmotes(g, nameX, y + 1, nm, chanFav(chIdx) ? 0xFFE0 : 0x07FF, 1);
 }
 
 // Opens the combined-list entry (channels first, then filtered nodes).
@@ -3232,6 +3655,20 @@ void AdvUI::openEntry(int s)
 
 // Removes every message of a conversation from the ring (compacting it), plus any
 // now-orphaned reactions, and persists. Channel = its broadcasts; DM = both directions.
+void AdvUI::openNodeInfo(int s)
+{
+    if (s < chanCount)
+        return; // channels have no NodeInfoLite page
+    meshtastic_NodeInfoLite *node = nodeAt(filtered[s - chanCount]);
+    if (!node)
+        return;
+    nodeReturn = (mode == MODE_PICKER) ? MODE_PICKER : MODE_NODES;
+    selectedChannel = -1;
+    selectedNum = node->num;
+    infoScroll = 0;
+    mode = MODE_NODEINFO;
+}
+
 void AdvUI::deleteConversation(const Conv &c)
 {
     int w = 0;
@@ -3395,6 +3832,22 @@ void AdvUI::drawChats()
         g->setCursor(6, 70);
         g->print("type a name to find a node");
         drawFooter(g, "type find   Tab: all nodes");
+        if (g_volToastMs && millis() - g_volToastMs < 1500) {
+            char vb[16];
+            if (g_sfxVol)
+                snprintf(vb, sizeof(vb), "Vol %u/10", (unsigned)g_sfxVol);
+            else
+                strcpy(vb, "Muted");
+            int tw = g->textWidth(vb) + 10;
+            int x = (240 - tw) / 2;
+            g->fillRect(x, 54, tw, 16, 0x2945);
+            g->drawRect(x, 54, tw, 16, 0x07FF);
+            g->setFont(&lgfx::fonts::Font0);
+            g->setTextSize(1);
+            g->setTextColor(0xFFFF);
+            g->setCursor(x + 5, 58);
+            g->print(vb);
+        }
         if (haveCanvas)
             canvas.pushSprite(0, 0);
         return;
@@ -3448,18 +3901,14 @@ void AdvUI::drawChats()
             snprintf(nm, sizeof(nm), "#%s", chanName(c.ch));
         } else {
             meshtastic_NodeInfoLite *n = nodeByNum(c.node);
-            const char *nn = n ? nodeName(n) : "";
+            const char *nn = n ? nodeListName(n) : "";
             if (nn[0])
                 snprintf(nm, sizeof(nm), "%s", nn);
             else
                 snprintf(nm, sizeof(nm), "!%08x", (unsigned)c.node);
         }
-        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
-        g->setTextSize(1);
-        fitWidth(g, nm, 236 - nameX - (tw ? tw + 6 : 0));
-        g->setTextColor(fav ? 0xFFE0 : (c.isChan ? 0x07FF : 0xFFFF));
-        g->setCursor(nameX, y);
-        g->print(nm);
+        fitWidthEmotes(g, nm, 236 - nameX - (tw ? tw + 6 : 0));
+        printLineEmotes(g, nameX, y, nm, fav ? 0xFFE0 : (c.isChan ? 0x07FF : 0xFFFF), 1);
         // preview (second line): "> " for our own last message, sender name for channel
         // messages (many senders), inline emoji, truncated
         char pv[80];
@@ -3489,6 +3938,23 @@ void AdvUI::drawChats()
         drawFooter(g, "Delete this chat? Enter = yes   ESC = no", 0xF800); // red
     else
         drawFooter(g, "ENTER open  Del erase  Tab nodes");
+
+    if (g_volToastMs && millis() - g_volToastMs < 1500) {
+        char vb[16];
+        if (g_sfxVol)
+            snprintf(vb, sizeof(vb), "Vol %u/10", (unsigned)g_sfxVol);
+        else
+            strcpy(vb, "Muted");
+        int tw = g->textWidth(vb) + 10;
+        int x = (240 - tw) / 2;
+        g->fillRect(x, 54, tw, 16, 0x2945);
+        g->drawRect(x, 54, tw, 16, 0x07FF);
+        g->setFont(&lgfx::fonts::Font0);
+        g->setTextSize(1);
+        g->setTextColor(0xFFFF);
+        g->setCursor(x + 5, 58);
+        g->print(vb);
+    }
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -3599,7 +4065,7 @@ void AdvUI::drawNodeList()
         y += rowH;
     }
 
-    drawFooter(g, "Del filter  </>fav  ENTER  type  ESC");
+    drawFooter(g, "Del filt  ENTER chat  ^ENT info");
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -3667,8 +4133,275 @@ void AdvUI::drawPicker()
         y += rowH;
     }
 
-    drawFooter(g, "up/dn  </>fav  ENTER open  ESC back");
+    drawFooter(g, "ENTER chat  ^ENT info  ESC");
 
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+void AdvUI::drawNodeInfo()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+
+    meshtastic_NodeInfoLite *n = nodeByNum(selectedNum);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Node info");
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    if (!n) {
+        g->setTextColor(0x8410);
+        g->setCursor(4, 20);
+        g->printf("!%08x  (left DB)", (unsigned)selectedNum);
+        drawFooter(g, "ESC back");
+        if (haveCanvas)
+            canvas.pushSprite(0, 0);
+        return;
+    }
+
+    // Same row geometry as Settings: FreeSansBold9pt7b, rowH=15, label left / value right.
+    struct Row {
+        const char *k;
+        char v[40];
+        uint16_t vc;
+        bool emotes; // Short/Long may be CJK — draw via Unifont
+    };
+    Row rows[12];
+    int nRows = 0;
+    auto add = [&](const char *k, const char *v, uint16_t vc = 0x9CD3, bool emotes = false) {
+        if (nRows >= (int)(sizeof(rows) / sizeof(rows[0])))
+            return;
+        rows[nRows].k = k;
+        snprintf(rows[nRows].v, sizeof(rows[nRows].v), "%s", v);
+        rows[nRows].vc = vc;
+        rows[nRows].emotes = emotes;
+        nRows++;
+    };
+
+    add("Short", n->short_name[0] ? n->short_name : "-", 0xFFE0, true);
+    add("Long", n->long_name[0] ? n->long_name : "-", 0xFFFF, true);
+    {
+        char id[12];
+        snprintf(id, sizeof(id), "!%08x", (unsigned)n->num);
+        add("ID", id, 0x07E0);
+    }
+    add("Role", roleTag(n));
+    {
+        char buf[16];
+        if (n->has_hops_away)
+            snprintf(buf, sizeof(buf), "%u", (unsigned)n->hops_away);
+        else
+            strcpy(buf, "?");
+        add("Hops", buf);
+    }
+    {
+        char buf[16];
+        if (n->snr != 0)
+            snprintf(buf, sizeof(buf), "%.1f dB", (double)n->snr);
+        else
+            strcpy(buf, "-");
+        add("SNR", buf);
+    }
+    {
+        char buf[16];
+        if (!n->last_heard)
+            strcpy(buf, "-");
+        else if (getTime(false) < kValidEpoch || (uint32_t)getTime(false) < n->last_heard)
+            strcpy(buf, "?");
+        else {
+            uint32_t s = sinceLastSeen(n);
+            if (s < 60)
+                strcpy(buf, "now");
+            else if (s < 3600)
+                snprintf(buf, sizeof(buf), "%um ago", (unsigned)(s / 60));
+            else if (s < 86400)
+                snprintf(buf, sizeof(buf), "%uh ago", (unsigned)(s / 3600));
+            else
+                snprintf(buf, sizeof(buf), "%ud ago", (unsigned)(s / 86400));
+        }
+        add("Heard", buf);
+    }
+    add("Via", nodeInfoLiteViaMqtt(n) ? "MQTT" : "LoRa");
+    {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%u", (unsigned)n->channel);
+        add("Chan", buf);
+    }
+    {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "0x%02x", (unsigned)n->next_hop);
+        add("Nexthop", buf);
+    }
+    {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%u", (unsigned)n->hw_model);
+        add("HW", buf);
+    }
+    {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%s%s%s", isFav(n) ? "fav " : "", nodeInfoLiteIsIgnored(n) ? "ign " : "",
+                 n->public_key.size ? "PKI" : "no-key");
+        add("Flags", buf);
+    }
+
+    const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+    if (infoScroll > nRows - maxRows)
+        infoScroll = nRows > maxRows ? nRows - maxRows : 0;
+    if (infoScroll < 0)
+        infoScroll = 0;
+
+    for (int r = 0; r < maxRows; r++) {
+        int i = infoScroll + r;
+        if (i >= nRows)
+            break;
+        int y = top + r * rowH;
+
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextSize(1);
+        g->setTextColor(0xFFFF);
+        g->setCursor(6, y + 1);
+        g->print(rows[i].k);
+        int lw = g->textWidth(rows[i].k);
+        int budget = 230 - (6 + lw);
+        if (budget < 24)
+            budget = 24;
+
+        if (rows[i].emotes) {
+            fitWidthEmotes(g, rows[i].v, budget);
+            int vw = lineWidthEmotes(g, rows[i].v);
+            printLineEmotes(g, 236 - vw, y + 1, rows[i].v, rows[i].vc, 1);
+        } else {
+            g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+            fitWidth(g, rows[i].v, budget);
+            g->setTextColor(rows[i].vc);
+            g->setCursor(236 - g->textWidth(rows[i].v), y + 1);
+            g->print(rows[i].v);
+        }
+    }
+
+    drawFooter(g, "ESC  ENTER chat  T trace");
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+void AdvUI::startTrace(uint32_t to)
+{
+    if (!to || to == NODENUM_BROADCAST || to == myNodeNum()) {
+        g_traceTarget = to;
+        snprintf(g_traceWho, sizeof(g_traceWho), "%s", to == myNodeNum() ? "self" : "?");
+        g_traceResult[0] = 0;
+        finishTraceFail(to == myNodeNum() ? "Cannot trace self" : "Invalid node");
+        traceScroll = 0;
+        mode = MODE_TRACE;
+        return;
+    }
+    meshtastic_NodeInfoLite *n = nodeByNum(to);
+    if (n)
+        snprintf(g_traceWho, sizeof(g_traceWho), "%s", nodeListName(n)[0] ? nodeListName(n) : "");
+    if (!g_traceWho[0])
+        snprintf(g_traceWho, sizeof(g_traceWho), "!%08x", (unsigned)to);
+    g_traceTarget = to;
+    g_traceResult[0] = 0;
+    g_tracePktId = 0;
+    g_traceStartMs = millis();
+    g_traceState = TRACE_WAIT;
+    traceScroll = 0;
+    uint32_t id = sendTracePacket(to);
+    if (!id) {
+        finishTraceFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Failed to send");
+    } else {
+        g_tracePktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_TRACE;
+}
+
+void AdvUI::drawTrace()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Trace route");
+    {
+        char who[28];
+        snprintf(who, sizeof(who), "%s", g_traceWho);
+        fitWidthEmotes(g, who, 120);
+        printLineEmotes(g, 236 - lineWidthEmotes(g, who), 2, who, 0xFFE0, 1);
+    }
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    if (g_traceState == TRACE_WAIT) {
+        uint32_t sec = (millis() - g_traceStartMs) / 1000;
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextColor(0xFFFF);
+        g->setCursor(6, 40);
+        g->print("Tracing...");
+        g->setFont(&lgfx::fonts::Font0);
+        g->setTextColor(0x8410);
+        g->setCursor(6, 62);
+        g->printf("%lus  (timeout %lus)", (unsigned long)sec, (unsigned long)(kTraceTimeoutMs / 1000));
+        g->setCursor(6, 76);
+        g->print("Waiting for route reply");
+        drawFooter(g, "ESC cancel");
+    } else {
+        const char *body = g_traceResult[0] ? g_traceResult : "(empty)";
+        // Split on newlines into display rows (soft-wrap long hops at ~38 cols of Font0).
+        static char lines[16][48];
+        int nLines = 0;
+        const char *p = body;
+        while (*p && nLines < 16) {
+            char row[96];
+            int o = 0;
+            while (*p && *p != '\n' && o < (int)sizeof(row) - 1)
+                row[o++] = *p++;
+            row[o] = 0;
+            if (*p == '\n')
+                p++;
+            // soft-wrap by glyph width budget ~228px
+            const char *q = row;
+            while (*q && nLines < 16) {
+                char piece[48];
+                int po = 0;
+                while (*q) {
+                    int ul = utf8Len((unsigned char)*q);
+                    char tmp[48];
+                    int tn = po;
+                    for (int k = 0; k < ul && q[k]; k++)
+                        tmp[tn++] = q[k];
+                    tmp[tn] = 0;
+                    g->setFont(&cyrFont);
+                    if (po > 0 && lineWidthEmotes(g, tmp) > 228)
+                        break;
+                    for (int k = 0; k < ul && q[k] && po < (int)sizeof(piece) - 1; k++)
+                        piece[po++] = *q++;
+                    piece[po] = 0;
+                    if (!ul)
+                        break;
+                }
+                piece[po] = 0;
+                snprintf(lines[nLines++], sizeof(lines[0]), "%s", piece[0] ? piece : " ");
+            }
+        }
+        const int top = 16, rowH = 14, maxRows = (124 - top) / rowH;
+        if (traceScroll > nLines - maxRows)
+            traceScroll = nLines > maxRows ? nLines - maxRows : 0;
+        if (traceScroll < 0)
+            traceScroll = 0;
+        uint16_t col = g_traceState == TRACE_ERR ? 0xF800 : 0xFFFF;
+        for (int r = 0; r < maxRows; r++) {
+            int i = traceScroll + r;
+            if (i >= nLines)
+                break;
+            printLineEmotes(g, 4, top + r * rowH, lines[i], col, 1);
+        }
+        drawFooter(g, g_traceState == TRACE_ERR ? "ESC back  R retry" : (nLines > maxRows ? "up/dn  ESC back  R retry" : "ESC back  R retry"));
+    }
     if (haveCanvas)
         canvas.pushSprite(0, 0);
 }
@@ -4192,11 +4925,76 @@ void AdvUI::drawSetName()
 
 // Writes the edited name into the engine's owner and broadcasts it — the same
 // path AdminModule::handleSetOwner takes, but driven from our UI.
+bool decodePsk(const char *in, meshtastic_ChannelSettings &settings)
+{
+    if (!in[0] || !strcasecmp(in, "default")) {
+        settings.psk.size = 1;
+        settings.psk.bytes[0] = 1;
+        return true;
+    }
+    if (!strcasecmp(in, "none") || !strcasecmp(in, "aq==")) {
+        settings.psk.size = 0;
+        return true;
+    }
+    auto digit = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        return c == '+' ? 62 : c == '/' ? 63 : -1;
+    };
+    size_t n = strlen(in);
+    if (!n || n % 4)
+        return false;
+    size_t out = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int a = digit(in[i]), b = digit(in[i + 1]);
+        int c = in[i + 2] == '=' ? 0 : digit(in[i + 2]);
+        int d = in[i + 3] == '=' ? 0 : digit(in[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0 || out >= sizeof(settings.psk.bytes))
+            return false;
+        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+        settings.psk.bytes[out++] = (uint8_t)(v >> 16);
+        if (in[i + 2] != '=') {
+            if (out >= sizeof(settings.psk.bytes))
+                return false;
+            settings.psk.bytes[out++] = (uint8_t)(v >> 8);
+        }
+        if (in[i + 3] != '=') {
+            if (out >= sizeof(settings.psk.bytes))
+                return false;
+            settings.psk.bytes[out++] = (uint8_t)v;
+        }
+    }
+    settings.psk.size = out;
+    return out == 1 || out == 16 || out == 32;
+}
+
 bool AdvUI::applyName()
 {
     if (editTarget >= 20) { // WiFi / MQTT text field -> config/moduleConfig; saved on net-page exit
         netSetText(editTarget, nameBuf);
         netDirty = true;
+        return false;
+    }
+    if (editTarget == 5) {
+        meshtastic_Channel ch = g_radioCompanion ? g_compChans[0] : channels.getByIndex(0);
+        if (!ch.has_settings || !decodePsk(nameBuf, ch.settings))
+            return false;
+        if (g_radioCompanion) {
+            meshtastic_AdminMessage adm = meshtastic_AdminMessage_init_default;
+            adm.which_payload_variant = meshtastic_AdminMessage_set_channel_tag;
+            adm.set_channel = ch;
+            if (sendAdminToNode(adm))
+                g_compChans[0] = ch;
+            return false;
+        }
+        channels.setChannel(ch);
+        channels.onConfigChanged();
+        if (nodeDB)
+            nodeDB->saveToDisk(SEGMENT_CHANNELS);
         return false;
     }
     if (editTarget == 2) { // frequency (MHz) -> override_frequency; radio restart to apply
@@ -4320,10 +5118,11 @@ void AdvUI::drawSettings()
     g->setTextSize(1);
     g->setTextColor(0x07FF); // cyan
     g->setCursor(4, 3);
-    g->printf("Settings%s", setSection == 0   ? " / Node"
-                            : setSection == 1 ? " / LoRa"
-                            : setSection == 2 ? " / Device"
-                                              : "");
+    static const char *secNames[] = {"Node", "LoRa", "Position", "Channels", "Bluetooth", "Power", "Device"};
+    if (setSection >= 0 && setSection < 7)
+        g->printf("Settings / %s", secNames[setSection]);
+    else
+        g->print("Settings");
     if (setSection < 0) { // app version, right-aligned on the header of the top menu
         const char *ver = ADVUI_VERSION;
         g->setTextColor(0x8410); // gray
@@ -4332,40 +5131,47 @@ void AdvUI::drawSettings()
     }
     g->drawFastHLine(0, 13, 240, 0x39C7);
 
-    const char *labels[kNumSettings] = {"Name", "Short",       "Region", "Preset", "Frequency",
-                                        "Channel", "Role",     "Hops",   "Power",  "Rebroadcast",
-                                        "UTC",     "WiFi",     "MQTT",   "Screen", "Radio",
-                                        "Font",    "Clock",    "GPS",    "Sort",   "Sound"};
-    char vals[kNumSettings][24];
+    const char *labels[kNumSettings] = {
+        "Name", "Short", "Region", "Preset", "Slot", "Frequency", "Role", "Hops", "Power", "Rebroadcast",
+        "UTC", "Network", "MQTT", "Screen", "Radio", "Font", "Clock", "GPS", "Sort", "Sound",
+        "ChanName", "ChanPSK", "Uplink", "Downlink", "PosBcast", "PosSmart", "GpsUpdate",
+        "Bluetooth", "Power save", "Wait Bluetooth", "Buzzer", "NodeInfo", "Reboot", "Modules"};
+    char vals[kNumSettings][24] = {};
     if (g_radioCompanion) { // rows 0-5 show (and remote-admin edit) the linked node
         meshtastic_NodeInfoLite *me = g_linkMyNode ? nodeByNum(g_linkMyNode) : nullptr;
         snprintf(vals[0], sizeof(vals[0]), "%s", me && me->long_name[0] ? me->long_name : "?");
         snprintf(vals[1], sizeof(vals[1]), "%s", me && me->short_name[0] ? me->short_name : "?");
-        snprintf(vals[2], sizeof(vals[2]), "%s", g_compLoraValid ? regionName(g_compLora.region) : "?");
+        snprintf(vals[2], sizeof(vals[2]), "%s",
+                 g_compLoraValid ? optName(kRegionOpts, kRegionCount, g_compLora.region) : "?");
         if (g_compLoraValid)
-            snprintf(vals[3], sizeof(vals[3]), "%s", g_compLora.use_preset ? presetName(g_compLora.modem_preset) : "custom");
+            snprintf(vals[3], sizeof(vals[3]), "%s",
+                     g_compLora.use_preset ? optName(kPresetOpts, kPresetCount, g_compLora.modem_preset) : "custom");
         else
             strcpy(vals[3], "?");
+        snprintf(vals[4], sizeof(vals[4]), "%s",
+                 g_compLoraValid ? optName(kSlotOpts, kSlotCount, g_compLora.channel_num) : "?");
         if (g_compLoraValid && g_compLora.override_frequency > 0)
-            snprintf(vals[4], sizeof(vals[4]), "%.3f", (double)g_compLora.override_frequency);
+            snprintf(vals[5], sizeof(vals[5]), "%.3f", (double)g_compLora.override_frequency);
         else
-            strcpy(vals[4], g_compLoraValid ? "auto" : "?");
-        snprintf(vals[5], sizeof(vals[5]), "%s", chanName(0));
+            strcpy(vals[5], g_compLoraValid ? "auto" : "?");
+        snprintf(vals[20], sizeof(vals[20]), "%s", chanName(0));
     } else {
         snprintf(vals[0], sizeof(vals[0]), "%s", owner.long_name[0] ? owner.long_name : "(unset)");
         snprintf(vals[1], sizeof(vals[1]), "%s", owner.short_name[0] ? owner.short_name : "(unset)");
-        snprintf(vals[2], sizeof(vals[2]), "%s", regionName(config.lora.region));
-        snprintf(vals[3], sizeof(vals[3]), "%s", config.lora.use_preset ? presetName(config.lora.modem_preset) : "custom");
+        snprintf(vals[2], sizeof(vals[2]), "%s", optName(kRegionOpts, kRegionCount, config.lora.region));
+        snprintf(vals[3], sizeof(vals[3]), "%s",
+                 config.lora.use_preset ? optName(kPresetOpts, kPresetCount, config.lora.modem_preset) : "custom");
+        snprintf(vals[4], sizeof(vals[4]), "%s", optName(kSlotOpts, kSlotCount, config.lora.channel_num));
         if (config.lora.override_frequency > 0)
-            snprintf(vals[4], sizeof(vals[4]), "%.3f", (double)config.lora.override_frequency);
+            snprintf(vals[5], sizeof(vals[5]), "%.3f", (double)config.lora.override_frequency);
         else if (RadioLibInterface::instance && RadioLibInterface::instance->getFreq() > 0)
             // No override: show the OPERATING frequency (region + preset + slot).
             // "auto" here made a slot-20 user doubt their setting was applied and
             // reach for a manual override they didn't need.
-            snprintf(vals[4], sizeof(vals[4]), "%.3f", (double)RadioLibInterface::instance->getFreq());
+            snprintf(vals[5], sizeof(vals[5]), "%.3f", (double)RadioLibInterface::instance->getFreq());
         else
-            strcpy(vals[4], "auto");
-        snprintf(vals[5], sizeof(vals[5]), "%s", channels.getName(0));
+            strcpy(vals[5], "auto");
+        snprintf(vals[20], sizeof(vals[20]), "%s", channels.getName(0));
     }
     if (g_radioCompanion) { // LoRa/device rows mirror the linked node too
         snprintf(vals[6], sizeof(vals[6]), "%s",
@@ -4416,7 +5222,12 @@ void AdvUI::drawSettings()
         } else
             strcpy(vals[16], "not set");
     }
-    strcpy(vals[17], config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? "on" : "off");
+    if (g_radioCompanion && !g_compPositionValid)
+        strcpy(vals[17], "?");
+    else {
+        const meshtastic_Config_PositionConfig &pc = g_radioCompanion ? g_compPosition : config.position;
+        strcpy(vals[17], pc.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? "on" : "off");
+    }
     strcpy(vals[18], kSortOpts[g_nodeSort < kSortCount ? g_nodeSort : 0].name);
     {
         int on = 0;
@@ -4425,6 +5236,49 @@ void AdvUI::drawSettings()
                 on++;
         snprintf(vals[19], sizeof(vals[19]), "%d/%d", on, kSfxCount);
     }
+    {
+        meshtastic_Channel ch = g_radioCompanion ? g_compChans[0] : channels.getByIndex(0);
+        bool ok = ch.has_settings;
+        if (!ok)
+            strcpy(vals[21], "?");
+        else if (!ch.settings.psk.size)
+            strcpy(vals[21], "none");
+        else if (ch.settings.psk.size == 1 && ch.settings.psk.bytes[0] == 1)
+            strcpy(vals[21], "default");
+        else
+            snprintf(vals[21], sizeof(vals[21]), "%u bytes", (unsigned)ch.settings.psk.size);
+        strcpy(vals[22], ok ? (ch.settings.uplink_enabled ? "on" : "off") : "?");
+        strcpy(vals[23], ok ? (ch.settings.downlink_enabled ? "on" : "off") : "?");
+    }
+    if (!g_radioCompanion || g_compPositionValid) {
+        const meshtastic_Config_PositionConfig &pc = g_radioCompanion ? g_compPosition : config.position;
+        snprintf(vals[24], sizeof(vals[24]), "%s",
+                 optName(kPosBcastOpts, kPosBcastCount, pc.position_broadcast_secs));
+        strcpy(vals[25], pc.position_broadcast_smart_enabled ? "on" : "off");
+        snprintf(vals[26], sizeof(vals[26]), "%s",
+                 optName(kGpsUpdateOpts, kGpsUpdateCount, pc.gps_update_interval));
+    } else
+        strcpy(vals[24], "?"), strcpy(vals[25], "?"), strcpy(vals[26], "?");
+    if (!g_radioCompanion || g_compBluetoothValid) {
+        const meshtastic_Config_BluetoothConfig &bc = g_radioCompanion ? g_compBluetooth : config.bluetooth;
+        strcpy(vals[27], bc.enabled ? "on" : "off");
+    } else
+        strcpy(vals[27], "?");
+    if (!g_radioCompanion || g_compPowerValid) {
+        const meshtastic_Config_PowerConfig &pc = g_radioCompanion ? g_compPower : config.power;
+        strcpy(vals[28], pc.is_power_saving ? "on" : "off");
+        snprintf(vals[29], sizeof(vals[29]), "%s", optName(kWaitBtOpts, kWaitBtCount, pc.wait_bluetooth_secs));
+    } else
+        strcpy(vals[28], "?"), strcpy(vals[29], "?");
+    if (!g_radioCompanion || g_compDeviceValid) {
+        const meshtastic_Config_DeviceConfig &dc = g_radioCompanion ? g_compDevice : config.device;
+        snprintf(vals[30], sizeof(vals[30]), "%s", optName(kBuzzerOpts, kBuzzerCount, dc.buzzer_mode));
+        snprintf(vals[31], sizeof(vals[31]), "%s",
+                 optName(kNodeInfoOpts, kNodeInfoCount, dc.node_info_broadcast_secs));
+    } else
+        strcpy(vals[30], "?"), strcpy(vals[31], "?");
+    strcpy(vals[32], rebootArmed ? "ENTER again" : ">");
+    strcpy(vals[33], ">");
 
     // What the current level shows: top = sections + direct entries (with a
     // representative value as the preview), sub = the section's flat items.
@@ -4432,21 +5286,22 @@ void AdvUI::drawSettings()
     const char *rowVal[kNumSettings];
     int listCount;
     if (setSection < 0) {
-        static const char *topNames[kTopCount] = {"Node", "LoRa", "WiFi", "MQTT", "Device", "Radio", "Sound"};
+        static const char *topNames[kTopCount] = {"Node", "LoRa", "Position", "Channels", "Network", "MQTT",
+                                                  "Bluetooth", "Power", "Device", "Modules", "Radio", "Sound"};
         // Sections show a ">" marker, not a value: previewing ONE of many
         // sub-items ("LoRa: MediumFast") read as if that WAS the setting and
         // sent people hunting in the wrong place. Direct entries (WiFi, MQTT,
         // Radio, Sound) are single-valued, so their previews stay.
-        static const uint8_t topPreview[kTopCount] = {0, 0, 11, 12, 0, 14, 19};
-        static const bool topIsSection[kTopCount] = {true, true, false, false, true, false, false};
+        static const uint8_t topPreview[kTopCount] = {0, 0, 0, 0, 11, 12, 0, 0, 0, 33, 14, 19};
+        static const bool topIsSection[kTopCount] = {true, true, true, true, false, false,
+                                                     true, true, true, false, false, false};
         listCount = kTopCount;
         for (int i = 0; i < kTopCount; i++) {
             rowLabel[i] = topNames[i];
             rowVal[i] = topIsSection[i] ? ">" : vals[topPreview[i]];
         }
     } else {
-        const uint8_t *items = setSection == 0 ? kSecNode : setSection == 1 ? kSecLora : kSecDevice;
-        listCount = setSection == 0 ? (int)sizeof(kSecNode) : setSection == 1 ? (int)sizeof(kSecLora) : (int)sizeof(kSecDevice);
+        const uint8_t *items = secItems(setSection, listCount);
         for (int i = 0; i < listCount; i++) {
             rowLabel[i] = labels[items[i]];
             rowVal[i] = vals[items[i]];
@@ -4703,6 +5558,59 @@ void AdvUI::drawSoundPage()
         canvas.pushSprite(0, 0);
 }
 
+void AdvUI::drawModPage()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    static const char *labels[] = {"NeighborInfo", "Neighbor over LoRa", "ExtNotify", "Ext alert message",
+                                   "Environment measure", "Device interval"};
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Modules");
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+    const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+    if (modSel < modScroll)
+        modScroll = modSel;
+    if (modSel >= modScroll + maxRows)
+        modScroll = modSel - maxRows + 1;
+    for (int r = 0; r < maxRows; r++) {
+        int i = modScroll + r;
+        if (i >= kModCount)
+            break;
+        int field = kModFields[i];
+        int y = top + r * rowH;
+        if (i == modSel)
+            g->fillRect(0, y - 1, 240, rowH, 0x2945);
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextColor(0xFFFF);
+        g->setCursor(6, y + 1);
+        g->print(labels[field]);
+        char value[20];
+        if (field == 0)
+            strcpy(value, moduleConfig.neighbor_info.enabled ? "on" : "off");
+        else if (field == 1)
+            strcpy(value, moduleConfig.neighbor_info.transmit_over_lora ? "on" : "off");
+        else if (field == 2)
+            strcpy(value, moduleConfig.external_notification.enabled ? "on" : "off");
+        else if (field == 3)
+            strcpy(value, moduleConfig.external_notification.alert_message ? "on" : "off");
+        else if (field == 4)
+            strcpy(value, moduleConfig.telemetry.environment_measurement_enabled ? "on" : "off");
+        else if (!moduleConfig.telemetry.device_update_interval)
+            strcpy(value, "default");
+        else
+            snprintf(value, sizeof(value), "%us", (unsigned)moduleConfig.telemetry.device_update_interval);
+        g->setTextColor(0x9CD3);
+        g->setCursor(236 - g->textWidth(value), y + 1);
+        g->print(value);
+    }
+    drawFooter(g, modDirty ? "ENTER change   ESC save+reboot" : "ENTER change   ESC back");
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
 // Companion: scan for Meshtastic nodes over BLE and pick the radio to pair with.
 void AdvUI::drawBleScan()
 {
@@ -4742,15 +5650,11 @@ void AdvUI::drawBleScan()
         int y = top + i * rowH;
         if (i == bleSel)
             g->fillRect(0, y - 1, 240, rowH, 0x2945);
-        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
-        g->setTextSize(1);
         char nm[24];
         snprintf(nm, sizeof(nm), "%s", g_scanHits[i].name[0] ? g_scanHits[i].name : g_scanHits[i].addr);
-        fitWidth(g, nm, 180);
+        fitWidthEmotes(g, nm, 180);
         bool saved = g_peerAddr[0] && !strcmp(g_peerAddr, g_scanHits[i].addr);
-        g->setTextColor(saved ? 0xFFE0 : 0xFFFF); // the saved peer shows yellow
-        g->setCursor(6, y + 1);
-        g->print(nm);
+        printLineEmotes(g, 6, y + 1, nm, saved ? 0xFFE0 : 0xFFFF, 1);
         char rb[10];
         snprintf(rb, sizeof(rb), "%ddB", g_scanHits[i].rssi);
         g->setFont(&lgfx::fonts::Font0);
@@ -5323,6 +6227,7 @@ void AdvUI::applyLoRa(int target, int value)
         case 0: lc.region = (meshtastic_Config_LoRaConfig_RegionCode)value; break;
         case 6: lc.hop_limit = (uint32_t)value; break;
         case 7: lc.tx_power = value; break;
+        case 11: lc.channel_num = value; break;
         default:
             lc.use_preset = true;
             lc.modem_preset = (meshtastic_Config_LoRaConfig_ModemPreset)value;
@@ -5341,10 +6246,112 @@ void AdvUI::applyLoRa(int target, int value)
     case 6: config.lora.hop_limit = (uint32_t)value; break;
     case 7: config.lora.tx_power = value; break;
     case 8: config.device.rebroadcast_mode = (meshtastic_Config_DeviceConfig_RebroadcastMode)value; break;
+    case 11: config.lora.channel_num = value; break;
     default:
         config.lora.use_preset = true;
         config.lora.modem_preset = (meshtastic_Config_LoRaConfig_ModemPreset)value;
     }
+    if (nodeDB)
+        nodeDB->saveToDisk(SEGMENT_CONFIG);
+    rebootAtMsec = millis() + 1500;
+    mode = MODE_REBOOT;
+}
+
+void AdvUI::applyPicked(int target, int value)
+{
+    if (target == 0 || target == 1 || target == 5 || target == 6 || target == 7 || target == 8 || target == 11) {
+        applyLoRa(target, value);
+        return;
+    }
+
+    bool positionCfg = target == 9 || target == 12 || target == 13 || target == 18;
+    bool bluetoothCfg = target == 19;
+    bool powerCfg = target == 14 || target == 20;
+    if (g_radioCompanion) {
+        if ((positionCfg && !g_compPositionValid) || (bluetoothCfg && !g_compBluetoothValid) ||
+            (powerCfg && !g_compPowerValid) || (!positionCfg && !bluetoothCfg && !powerCfg && !g_compDeviceValid))
+            return;
+        meshtastic_AdminMessage adm = meshtastic_AdminMessage_init_default;
+        adm.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+        bool sent = false;
+        if (positionCfg) {
+            adm.set_config.which_payload_variant = meshtastic_Config_position_tag;
+            auto &pc = adm.set_config.payload_variant.position;
+            pc = g_compPosition;
+            if (target == 9)
+                pc.gps_mode = value ? meshtastic_Config_PositionConfig_GpsMode_ENABLED
+                                    : meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+            else if (target == 12)
+                pc.position_broadcast_secs = value;
+            else if (target == 13)
+                pc.gps_update_interval = value;
+            else
+                pc.position_broadcast_smart_enabled = value;
+            if (sendAdminToNode(adm)) {
+                g_compPosition = pc;
+                sent = true;
+            }
+        } else if (bluetoothCfg) {
+            adm.set_config.which_payload_variant = meshtastic_Config_bluetooth_tag;
+            auto &bc = adm.set_config.payload_variant.bluetooth;
+            bc = g_compBluetooth;
+            bc.enabled = value;
+            if (sendAdminToNode(adm)) {
+                g_compBluetooth = bc;
+                sent = true;
+            }
+        } else if (powerCfg) {
+            adm.set_config.which_payload_variant = meshtastic_Config_power_tag;
+            auto &pc = adm.set_config.payload_variant.power;
+            pc = g_compPower;
+            if (target == 14)
+                pc.wait_bluetooth_secs = value;
+            else
+                pc.is_power_saving = value;
+            if (sendAdminToNode(adm)) {
+                g_compPower = pc;
+                sent = true;
+            }
+        } else {
+            adm.set_config.which_payload_variant = meshtastic_Config_device_tag;
+            auto &dc = adm.set_config.payload_variant.device;
+            dc = g_compDevice;
+            if (target == 15)
+                dc.buzzer_mode = (meshtastic_Config_DeviceConfig_BuzzerMode)value;
+            else
+                dc.node_info_broadcast_secs = value;
+            if (sendAdminToNode(adm)) {
+                g_compDevice = dc;
+                sent = true;
+            }
+        }
+        if (sent)
+            mode = MODE_BLELINK;
+        return;
+    }
+
+    if (target == 9)
+        config.position.gps_mode = value ? meshtastic_Config_PositionConfig_GpsMode_ENABLED
+                                         : meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+    else if (target == 12)
+        config.position.position_broadcast_secs = value;
+    else if (target == 13)
+        config.position.gps_update_interval = value;
+    else if (target == 18)
+        config.position.position_broadcast_smart_enabled = value;
+    else if (target == 19)
+        config.bluetooth.enabled = value;
+    else if (target == 14)
+        config.power.wait_bluetooth_secs = value;
+    else if (target == 20)
+        config.power.is_power_saving = value;
+    else if (target == 15)
+        config.device.buzzer_mode = (meshtastic_Config_DeviceConfig_BuzzerMode)value;
+    else
+        config.device.node_info_broadcast_secs = value;
+    config.has_position = config.has_position || positionCfg;
+    config.has_bluetooth = config.has_bluetooth || bluetoothCfg;
+    config.has_power = config.has_power || powerCfg;
     if (nodeDB)
         nodeDB->saveToDisk(SEGMENT_CONFIG);
     rebootAtMsec = millis() + 1500;
@@ -5383,7 +6390,14 @@ void AdvUI::openSetting(int item)
             optIndex(kPresetOpts, kPresetCount, (int)(g_radioCompanion ? g_compLora.modem_preset : config.lora.modem_preset));
         pickScroll = 0;
         mode = MODE_PICKLIST;
-    } else if (item == 4) { // Frequency (MHz)
+    } else if (item == 4) { // Channel slot
+        if (g_radioCompanion && !g_compLoraValid)
+            return;
+        pickTarget = 11;
+        pickSel = optIndex(kSlotOpts, kSlotCount, g_radioCompanion ? g_compLora.channel_num : config.lora.channel_num);
+        pickScroll = 0;
+        mode = MODE_PICKLIST;
+    } else if (item == 5) { // Frequency (MHz)
         if (g_radioCompanion && !g_compLoraValid)
             return;
         editTarget = 2;
@@ -5395,12 +6409,15 @@ void AdvUI::openSetting(int item)
         nameLen = strlen(nameBuf);
         nameReturn = MODE_SETTINGS;
         mode = MODE_SETNAME;
-    } else if (item == 5) { // Channel name
+    } else if (item == 20 || item == 21) { // Channel name / PSK
         if (g_radioCompanion && !g_compChans[0].has_settings)
             return; // channel not synced yet: nothing to round-trip
-        editTarget = 3;
-        strncpy(nameBuf, g_radioCompanion ? g_compChans[0].settings.name : channels.getByIndex(0).settings.name,
-                sizeof(nameBuf));
+        editTarget = item == 20 ? 3 : 5;
+        if (item == 20)
+            strncpy(nameBuf, g_radioCompanion ? g_compChans[0].settings.name : channels.getByIndex(0).settings.name,
+                    sizeof(nameBuf));
+        else
+            nameBuf[0] = 0;
         nameBuf[sizeof(nameBuf) - 1] = 0;
         nameLen = strlen(nameBuf);
         nameReturn = MODE_SETTINGS;
@@ -5460,12 +6477,98 @@ void AdvUI::openSetting(int item)
         pickSel = g_radioCompanion ? 1 : 0;
         pickScroll = 0;
         mode = MODE_PICKLIST;
-    } else if (item == 17) { // GPS on/off (local device position config)
+    } else if (item == 17) { // GPS on/off
+        if (g_radioCompanion && !g_compPositionValid)
+            return;
         pickTarget = 9;
         pickSel = optIndex(kGpsOpts, kGpsCount,
-                           config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? 1 : 0);
+                           (g_radioCompanion ? g_compPosition.gps_mode : config.position.gps_mode) ==
+                                   meshtastic_Config_PositionConfig_GpsMode_ENABLED
+                               ? 1
+                               : 0);
         pickScroll = 0;
         mode = MODE_PICKLIST;
+    } else if (item == 22 || item == 23) {
+        meshtastic_Channel ch = g_radioCompanion ? g_compChans[0] : channels.getByIndex(0);
+        if (!ch.has_settings)
+            return;
+        if (item == 22)
+            ch.settings.uplink_enabled = !ch.settings.uplink_enabled;
+        else
+            ch.settings.downlink_enabled = !ch.settings.downlink_enabled;
+        if (g_radioCompanion) {
+            meshtastic_AdminMessage adm = meshtastic_AdminMessage_init_default;
+            adm.which_payload_variant = meshtastic_AdminMessage_set_channel_tag;
+            adm.set_channel = ch;
+            if (sendAdminToNode(adm))
+                g_compChans[0] = ch;
+        } else {
+            channels.setChannel(ch);
+            channels.onConfigChanged();
+            if (nodeDB)
+                nodeDB->saveToDisk(SEGMENT_CHANNELS);
+        }
+    } else if (item == 24 || item == 26) {
+        if (g_radioCompanion && !g_compPositionValid)
+            return;
+        pickTarget = item == 24 ? 12 : 13;
+        int value = item == 24 ? (g_radioCompanion ? g_compPosition.position_broadcast_secs
+                                                   : config.position.position_broadcast_secs)
+                               : (g_radioCompanion ? g_compPosition.gps_update_interval
+                                                   : config.position.gps_update_interval);
+        PickList p = pickListFor(pickTarget);
+        pickSel = optIndex(p.opts, p.cnt, value);
+        pickScroll = 0;
+        mode = MODE_PICKLIST;
+    } else if (item == 25) {
+        if (g_radioCompanion && !g_compPositionValid)
+            return;
+        applyPicked(18, !(g_radioCompanion ? g_compPosition.position_broadcast_smart_enabled
+                                           : config.position.position_broadcast_smart_enabled));
+    } else if (item == 27) {
+        if (g_radioCompanion && !g_compBluetoothValid)
+            return;
+        applyPicked(19, !(g_radioCompanion ? g_compBluetooth.enabled : config.bluetooth.enabled));
+    } else if (item == 28) {
+        if (g_radioCompanion && !g_compPowerValid)
+            return;
+        applyPicked(20, !(g_radioCompanion ? g_compPower.is_power_saving : config.power.is_power_saving));
+    } else if (item == 29 || item == 30 || item == 31) {
+        if ((item == 29 && g_radioCompanion && !g_compPowerValid) ||
+            (item != 29 && g_radioCompanion && !g_compDeviceValid))
+            return;
+        pickTarget = item == 29 ? 14 : item == 30 ? 15 : 16;
+        int value;
+        if (item == 29)
+            value = (int)(g_radioCompanion ? g_compPower.wait_bluetooth_secs : config.power.wait_bluetooth_secs);
+        else if (item == 30)
+            value = (int)(g_radioCompanion ? g_compDevice.buzzer_mode : config.device.buzzer_mode);
+        else
+            value = (int)(g_radioCompanion ? g_compDevice.node_info_broadcast_secs : config.device.node_info_broadcast_secs);
+        PickList p = pickListFor(pickTarget);
+        pickSel = optIndex(p.opts, p.cnt, value);
+        pickScroll = 0;
+        mode = MODE_PICKLIST;
+    } else if (item == 32) {
+        if (!rebootArmed) {
+            rebootArmed = true; // first Enter arms; second confirms (shown as "ENTER again")
+            return;
+        }
+        rebootArmed = false;
+        if (g_radioCompanion) {
+            meshtastic_AdminMessage adm = meshtastic_AdminMessage_init_default;
+            adm.which_payload_variant = meshtastic_AdminMessage_reboot_seconds_tag;
+            adm.reboot_seconds = 1;
+            if (sendAdminToNode(adm))
+                mode = MODE_BLELINK;
+        } else {
+            rebootAtMsec = millis() + 500;
+            mode = MODE_REBOOT;
+        }
+    } else if (item == 33) {
+        modSel = modScroll = 0;
+        modDirty = false;
+        mode = MODE_MODPAGE;
     } else if (item == 11 || item == 12) { // WiFi / MQTT sub-page
         netPage = item == 11 ? 0 : 1;
         netSel = 0;
@@ -5494,10 +6597,11 @@ void AdvUI::handleKey(char ch)
 
     // Key feedback first; later actions (send / delete) may override with a louder SFX.
     // On the Sound page itself stay quiet — Enter's toggle preview is the only cue.
-    if (mode != MODE_SNDPAGE) {
+    // Volume nudges play their own preview inside nudgeSfxVol.
+    if (mode != MODE_SNDPAGE && c != AdvKeyboard::kVolUp && c != AdvKeyboard::kVolDown) {
         if (c == AdvKeyboard::kLongEsc)
             playSfx(SFX_CONFIRM); // opens Settings
-        else if (c == AdvKeyboard::kLang)
+        else if (c == AdvKeyboard::kLang || c == AdvKeyboard::kNodeInfo)
             playSfx(SFX_NAV);
         else if (enter)
             playSfx(SFX_CONFIRM);
@@ -5514,6 +6618,12 @@ void AdvUI::handleKey(char ch)
         setScroll = 0;
         setSection = -1;
         mode = MODE_SETTINGS;
+        return;
+    }
+
+    // Chats list: Ctrl+, / Ctrl+. (also with Shift as < >) nudge master volume.
+    if ((c == AdvKeyboard::kVolUp || c == AdvKeyboard::kVolDown) && mode == MODE_CHATS) {
+        nudgeSfxVol(c == AdvKeyboard::kVolUp ? 1 : -1);
         return;
     }
 
@@ -5537,9 +6647,8 @@ void AdvUI::handleKey(char ch)
         } else if (enter) {
             if (inputIsZh() && imeHasRaw())
                 imeCommit(nameBuf, nameLen, sizeof(nameBuf), maxLen);
-            // A blank channel name is legitimate (it means "the preset default"), so the
-            // channel editor applies even when emptied; the other editors need text.
-            bool rebooting = (nameLen || editTarget == 3) && applyName();
+            // Blank channel name/PSK select their respective defaults.
+            bool rebooting = (nameLen || editTarget == 3 || editTarget == 5) && applyName();
             imeReset();
             pendingLat = 0;
             if (!rebooting)
@@ -5554,12 +6663,15 @@ void AdvUI::handleKey(char ch)
                 if (nameLen)
                     nameBuf[--nameLen] = 0;
             }
-        } else if (inputIsRu() && !numeric && editTarget < 20 && printable && nameLen + 2 < sizeof(nameBuf)) {
+        } else if (inputIsRu() && !numeric && editTarget < 20 && editTarget != 5 && printable &&
+                   nameLen + 2 < sizeof(nameBuf)) {
             translitFeed(nameBuf, nameLen, sizeof(nameBuf), c, pendingLat); // WiFi/MQTT fields stay Latin
-        } else if (inputIsZh() && !numeric && editTarget < 20 && printable) {
+        } else if (inputIsZh() && !numeric && editTarget < 20 && editTarget != 5 && printable) {
             if (imeCanFeed((char)c)) {
                 imeFeed((char)c);
-            } else if (c >= '1' && c <= '6' && imeHasRaw()) {
+            } else if ((c == '[' || c == ']') && imeHasRaw() && g_imeCandCount) {
+                imePage(c == ']' ? +1 : -1);
+            } else if (c >= '1' && c <= '0' + kImePageSize && imeHasRaw()) {
                 imePickDigit((uint8_t)(c - '1'), nameBuf, nameLen, sizeof(nameBuf), maxLen);
             } else if (c == ' ') {
                 if (!imeCommit(nameBuf, nameLen, sizeof(nameBuf), maxLen) && nameLen < maxLen) {
@@ -5589,43 +6701,49 @@ void AdvUI::handleKey(char ch)
     }
 
     if (mode == MODE_SETTINGS) {
-        const uint8_t *items = setSection == 0 ? kSecNode : setSection == 1 ? kSecLora : kSecDevice;
-        int listCount = setSection < 0    ? kTopCount
-                        : setSection == 0 ? (int)sizeof(kSecNode)
-                        : setSection == 1 ? (int)sizeof(kSecLora)
-                                          : (int)sizeof(kSecDevice);
+        int listCount = kTopCount;
+        const uint8_t *items = setSection < 0 ? nullptr : secItems(setSection, listCount);
         if (esc) {
+            rebootArmed = false;
             if (setSection >= 0) { // back to the top level, cursor on the section's row
-                setSel = setSection == 0 ? 0 : setSection == 1 ? 1 : 4;
+                static const uint8_t topForSection[] = {0, 1, 2, 3, 6, 7, 8};
+                setSel = topForSection[setSection < 7 ? setSection : 6];
                 setSection = -1;
                 setScroll = 0;
             } else {
                 mode = MODE_NODES;
             }
         } else if (up) {
+            rebootArmed = false;
             if (setSel > 0)
                 setSel--;
         } else if (down) {
+            rebootArmed = false;
             if (setSel < listCount - 1)
                 setSel++;
         } else if (enter) {
             if (setSection < 0) {
                 switch (setSel) {
-                case 0: // Node
-                case 1: // LoRa
+                case 0:
+                case 1:
+                case 2:
+                case 3:
                     setSection = setSel;
                     setSel = 0;
                     setScroll = 0;
                     break;
-                case 4: // Device
-                    setSection = 2;
+                case 6:
+                case 7:
+                case 8:
+                    setSection = setSel - 2;
                     setSel = 0;
                     setScroll = 0;
                     break;
-                case 2: openSetting(11); break; // WiFi
-                case 3: openSetting(12); break; // MQTT
-                case 5: openSetting(14); break; // Radio
-                case 6: openSetting(19); break; // Sound
+                case 4: openSetting(11); break;
+                case 5: openSetting(12); break;
+                case 9: openSetting(33); break;
+                case 10: openSetting(14); break;
+                case 11: openSetting(19); break;
                 }
             } else {
                 openSetting(items[setSel]);
@@ -5689,6 +6807,78 @@ void AdvUI::handleKey(char ch)
             // Preview the tone when enabling (force so a just-enabled bit always plays).
             if (on)
                 playSfx((Sfx)sndSel, true);
+        }
+        return;
+    }
+
+    if (mode == MODE_MODPAGE) {
+        if (esc) {
+            if (modDirty) {
+                if (nodeDB)
+                    nodeDB->saveToDisk(SEGMENT_MODULECONFIG);
+                rebootAtMsec = millis() + 1500;
+                mode = MODE_REBOOT;
+            } else
+                mode = MODE_SETTINGS;
+        } else if (up) {
+            if (modSel > 0)
+                modSel--;
+        } else if (down) {
+            if (modSel < kModCount - 1)
+                modSel++;
+        } else if (enter) {
+            bool changed = true;
+            switch (kModFields[modSel]) {
+            case 0:
+#if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
+                moduleConfig.has_neighbor_info = true;
+                moduleConfig.neighbor_info.enabled = !moduleConfig.neighbor_info.enabled;
+#else
+                changed = false;
+#endif
+                break;
+            case 1:
+#if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
+                moduleConfig.has_neighbor_info = true;
+                moduleConfig.neighbor_info.transmit_over_lora = !moduleConfig.neighbor_info.transmit_over_lora;
+#else
+                changed = false;
+#endif
+                break;
+            case 2:
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+                moduleConfig.has_external_notification = true;
+                moduleConfig.external_notification.enabled = !moduleConfig.external_notification.enabled;
+#else
+                changed = false;
+#endif
+                break;
+            case 3:
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+                moduleConfig.has_external_notification = true;
+                moduleConfig.external_notification.alert_message = !moduleConfig.external_notification.alert_message;
+#else
+                changed = false;
+#endif
+                break;
+            case 4:
+                moduleConfig.has_telemetry = true;
+                moduleConfig.telemetry.environment_measurement_enabled =
+                    !moduleConfig.telemetry.environment_measurement_enabled;
+                break;
+            default: {
+                static const uint32_t values[] = {0, 300, 900, 1800, 3600};
+                int i = 0;
+                while (i < (int)(sizeof(values) / sizeof(values[0])) - 1 &&
+                       values[i] != moduleConfig.telemetry.device_update_interval)
+                    i++;
+                moduleConfig.has_telemetry = true;
+                moduleConfig.telemetry.device_update_interval =
+                    values[(i + 1) % (sizeof(values) / sizeof(values[0]))];
+                break;
+            }
+            }
+            modDirty = modDirty || changed;
         }
         return;
     }
@@ -5806,19 +6996,8 @@ void AdvUI::handleKey(char ch)
                 } else {
                     mode = MODE_SETTINGS;
                 }
-            } else if (pickTarget == 9) { // GPS on/off: persist + reboot so the GPS thread re-reads it
-                config.position.gps_mode = kGpsOpts[pickSel].value
-                                               ? meshtastic_Config_PositionConfig_GpsMode_ENABLED
-                                               : meshtastic_Config_PositionConfig_GpsMode_DISABLED;
-                config.has_position = true;
-                if (nodeDB)
-                    nodeDB->saveToDisk(SEGMENT_CONFIG);
-                rebootAtMsec = millis() + 1500;
-                mode = MODE_REBOOT;
             } else {
-                // Region/Preset/Role/Hops/Power/Rebroadcast: radio config, needs a
-                // reboot (ours, or the linked node's via remote admin).
-                applyLoRa(pickTarget, pickListFor(pickTarget).opts[pickSel].value);
+                applyPicked(pickTarget, pickListFor(pickTarget).opts[pickSel].value);
             }
         }
         return;
@@ -5826,6 +7005,70 @@ void AdvUI::handleKey(char ch)
 
     if (mode == MODE_REBOOT)
         return; // rebooting shortly; ignore input
+
+    if (mode == MODE_NODEINFO) {
+        if (esc) {
+            mode = nodeReturn;
+            return;
+        }
+        if (up) {
+            if (infoScroll > 0)
+                infoScroll--;
+            return;
+        }
+        if (down) {
+            const int maxRows = (124 - 15) / 15;
+            const int nRows = 12;
+            if (infoScroll < nRows - maxRows)
+                infoScroll++;
+            return;
+        }
+        if (c == 't' || c == 'T') {
+            startTrace(selectedNum);
+            return;
+        }
+        if (enter) {
+            // Jump into the conversation with this node.
+            chatScroll = 0;
+            chatAnchorMsgIdx = firstUnreadIdx();
+            reactSel = -1;
+            reactStrip = false;
+            pendingReplyId = 0;
+            histDepth = 0;
+            histCount = 0;
+            histSeam = true;
+            histAvail = -1;
+            chatAtTop = false;
+            viewAnchorId = 0;
+            lastDrawScroll = 0;
+            mode = MODE_NODE;
+            return;
+        }
+        return;
+    }
+
+    if (mode == MODE_TRACE) {
+        if (esc) {
+            if (g_traceState == TRACE_WAIT)
+                g_traceState = TRACE_IDLE; // abandon in-flight wait
+            mode = MODE_NODEINFO;
+            return;
+        }
+        if ((c == 'r' || c == 'R') && g_traceState != TRACE_WAIT) {
+            startTrace(g_traceTarget ? g_traceTarget : selectedNum);
+            return;
+        }
+        if (up && g_traceState != TRACE_WAIT) {
+            if (traceScroll > 0)
+                traceScroll--;
+            return;
+        }
+        if (down && g_traceState != TRACE_WAIT) {
+            traceScroll++; // drawTrace clamps
+            return;
+        }
+        return;
+    }
 
     if (mode == MODE_NODE && reactStrip) { // quick-reaction strip is open
         if (esc) {
@@ -5998,15 +7241,15 @@ void AdvUI::handleKey(char ch)
 
     if (mode == MODE_COMPOSE) {
         if (inputIsZh() && imeHasRaw()) {
-            if ((left || up) && g_imeCandCount) {
-                imeMove(-1);
+            if (printable && c == '[' && g_imeCandCount) {
+                imePage(-1);
                 return;
             }
-            if ((right || down) && g_imeCandCount) {
-                imeMove(+1);
+            if (printable && c == ']' && g_imeCandCount) {
+                imePage(+1);
                 return;
             }
-            if (printable && c >= '1' && c <= '6') {
+            if (printable && c >= '1' && c <= '0' + kImePageSize) {
                 imePickDigit((uint8_t)(c - '1'), msgBuf, msgLen, sizeof(msgBuf));
                 return;
             }
@@ -6057,8 +7300,10 @@ void AdvUI::handleKey(char ch)
                     msgBuf[msgLen++] = ' ';
                     msgBuf[msgLen] = 0;
                 }
-            } else if (c >= '1' && c <= '6' && imeHasRaw()) {
+            } else if (c >= '1' && c <= '0' + kImePageSize && imeHasRaw()) {
                 imePickDigit((uint8_t)(c - '1'), msgBuf, msgLen, sizeof(msgBuf));
+            } else if ((c == '[' || c == ']') && imeHasRaw() && g_imeCandCount) {
+                imePage(c == ']' ? +1 : -1);
             } else {
                 if (imeHasRaw())
                     imeCommit(msgBuf, msgLen, sizeof(msgBuf));
@@ -6165,6 +7410,11 @@ void AdvUI::handleKey(char ch)
                 sel++;
             return;
         }
+        if (c == AdvKeyboard::kNodeInfo) {
+            if (sel < total)
+                openNodeInfo(sel);
+            return;
+        }
         if (enter) {
             if (sel < total)
                 openEntry(sel); // channel or node
@@ -6207,6 +7457,11 @@ void AdvUI::handleKey(char ch)
     if (down) {
         if (sel < total - 1)
             sel++;
+        return;
+    }
+    if (c == AdvKeyboard::kNodeInfo) {
+        if (sel < total)
+            openNodeInfo(sel);
         return;
     }
     if (enter) {
@@ -6372,13 +7627,29 @@ int32_t AdvUI::runOnce()
     }
 
 #ifdef HAS_I2S
-    // Advance the current SFX; isPlaying() both plays and reports. Stop when done.
-    if (g_sfxPlaying) {
-        if (!audioThread || !audioThread->isPlaying()) {
+    // Advance the current SFX; isPlaying() both plays and reports.
+    // Message tones nag like stock ExternalNotification: when the phrase ends
+    // and the nag window is still open, start it again.
+    if (g_sfxPlaying || g_sfxNagUntil) {
+        bool playing = audioThread && audioThread->isPlaying();
+        if (g_sfxPlaying && !playing) {
             if (audioThread)
                 audioThread->stop();
             g_sfxPlaying = false;
             g_sfxPri = 0;
+        }
+        if (g_sfxNagUntil) {
+            if ((int32_t)(millis() - g_sfxNagUntil) >= 0) {
+                if (!playing) {
+                    g_sfxNagUntil = 0; // timeout reached and song finished
+                }
+            } else if (!playing && g_sfxVol && (g_sfxMask & (1u << g_sfxNagTone))) {
+                applySfxGain();
+                const char *tone = kSfxTone[g_sfxNagTone];
+                audioThread->beginRttl(tone, strlen(tone));
+                g_sfxPlaying = true;
+                g_sfxPri = kSfxPri[g_sfxNagTone];
+            }
         }
     }
 #endif
@@ -6397,6 +7668,7 @@ int32_t AdvUI::runOnce()
     while (kb.hasEvent()) {
         char ch = kb.dequeueEvent();
         sawKey = true;
+        stopSfxNag(); // stock: any input cancels the ringtone nag (before the new key's SFX)
         if (wakeOnly) {
             // swallowed: the wake key must not also act
             playSfx(SFX_KEY);
@@ -6548,6 +7820,22 @@ int32_t AdvUI::runOnce()
     }
     blePump(); // drain the companion link's FromRadio stream (no-op when not connected)
 
+    // Traceroute: timeout the wait, and refresh the elapsed-seconds display.
+    if (g_traceState == TRACE_WAIT) {
+        if (millis() - g_traceStartMs > kTraceTimeoutMs)
+            finishTraceFail("No response");
+        if (mode == MODE_TRACE)
+            uiDirty = true; // tick the "Tracing… Ns" counter
+    }
+
+    // Keep the volume toast painted, then clear it once it expires.
+    if (g_volToastMs) {
+        if (millis() - g_volToastMs < 1500)
+            uiDirty = true;
+        else
+            g_volToastMs = 0, uiDirty = true;
+    }
+
     // Persist the conversation, debounced, so we don't hammer the flash.
     if (g_msgsDirty && millis() - g_lastSaveMs > 3000) {
         saveMsgs();
@@ -6593,6 +7881,10 @@ int32_t AdvUI::runOnce()
         drawKbMissing(); // wrong device: a clear notice beats a dead keyboard
     else if (mode == MODE_PICKER)
         drawPicker();
+    else if (mode == MODE_NODEINFO)
+        drawNodeInfo();
+    else if (mode == MODE_TRACE)
+        drawTrace();
     else if (mode == MODE_NODE || mode == MODE_COMPOSE)
         drawNode();
     else if (mode == MODE_SETNAME)
@@ -6603,6 +7895,8 @@ int32_t AdvUI::runOnce()
         drawNetPage();
     else if (mode == MODE_SNDPAGE)
         drawSoundPage();
+    else if (mode == MODE_MODPAGE)
+        drawModPage();
     else if (mode == MODE_BLESCAN)
         drawBleScan();
     else if (mode == MODE_BLEPIN)
@@ -6659,6 +7953,7 @@ class AdvRxModule : public MeshModule
         if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
             return false;
         return p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP ||
+               p->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP ||
                (p->decoded.portnum == meshtastic_PortNum_ROUTING_APP && p->decoded.request_id);
     }
 

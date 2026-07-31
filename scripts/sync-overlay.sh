@@ -114,6 +114,13 @@ if [ -f "$ESP32" ] && ! grep -q 'advui-inject-companionbt' "$ESP32"; then
   echo "injected advui companion-BT memory carve-out into main-esp32.cpp"
 fi
 
+# AudioThread: expose SetGain so ADV UI can offer a master volume control.
+AT="$FW/src/AudioThread.h"
+if [ -f "$AT" ] && ! grep -q 'advui-inject-setgain' "$AT"; then
+  git -C "$FW" apply "$ROOT/overlay/patches/audiothread-setgain.patch"
+  echo "injected advui setGain into AudioThread.h"
+fi
+
 # main.cpp: after NodeDB loads prefs and before Bluetooth memory may be released,
 # park the phone peripheral when companion mode is selected so PowerFSM never
 # starts NimbleBluetooth on top of the heap the central link needs.

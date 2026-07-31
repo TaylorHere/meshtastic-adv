@@ -35,6 +35,12 @@ meshtastic_Config_LoRaConfig g_compLora = meshtastic_Config_LoRaConfig_init_defa
 volatile bool g_compLoraValid = false;
 meshtastic_Config_DeviceConfig g_compDevice = meshtastic_Config_DeviceConfig_init_default;
 volatile bool g_compDeviceValid = false;
+meshtastic_Config_PositionConfig g_compPosition = meshtastic_Config_PositionConfig_init_default;
+volatile bool g_compPositionValid = false;
+meshtastic_Config_BluetoothConfig g_compBluetooth = meshtastic_Config_BluetoothConfig_init_default;
+volatile bool g_compBluetoothValid = false;
+meshtastic_Config_PowerConfig g_compPower = meshtastic_Config_PowerConfig_init_default;
+volatile bool g_compPowerValid = false;
 volatile int g_linkNodeBatt = -1;
 volatile int g_linkRssi = 0;
 
@@ -198,6 +204,11 @@ void connectBlocking()
     g_linkRxPkts = 0;
     g_linkMyNode = 0;
     g_linkConfigDone = false; // a fresh connect re-streams the config
+    g_compLoraValid = false;
+    g_compDeviceValid = false;
+    g_compPositionValid = false;
+    g_compBluetoothValid = false;
+    g_compPowerValid = false;
 
     BLEDevice::setSecurityCallbacks(&g_secCb);
     BLESecurity::setCapability(ESP_IO_CAP_IN);          // node shows the PIN, we enter it
@@ -305,6 +316,15 @@ void routeFromRadio(const uint8_t *bytes, uint16_t len)
         } else if (fr.config.which_payload_variant == meshtastic_Config_device_tag) {
             g_compDevice = fr.config.payload_variant.device; // role / rebroadcast, same round-trip
             g_compDeviceValid = true;
+        } else if (fr.config.which_payload_variant == meshtastic_Config_position_tag) {
+            g_compPosition = fr.config.payload_variant.position;
+            g_compPositionValid = true;
+        } else if (fr.config.which_payload_variant == meshtastic_Config_bluetooth_tag) {
+            g_compBluetooth = fr.config.payload_variant.bluetooth;
+            g_compBluetoothValid = true;
+        } else if (fr.config.which_payload_variant == meshtastic_Config_power_tag) {
+            g_compPower = fr.config.payload_variant.power;
+            g_compPowerValid = true;
         }
         break;
     case meshtastic_FromRadio_config_complete_id_tag:

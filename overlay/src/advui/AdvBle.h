@@ -84,6 +84,12 @@ extern meshtastic_Config_LoRaConfig g_compLora; // the node's full LoRa config (
 extern volatile bool g_compLoraValid;
 extern meshtastic_Config_DeviceConfig g_compDevice; // ditto for role / rebroadcast mode
 extern volatile bool g_compDeviceValid;
+extern meshtastic_Config_PositionConfig g_compPosition;
+extern volatile bool g_compPositionValid;
+extern meshtastic_Config_BluetoothConfig g_compBluetooth;
+extern volatile bool g_compBluetoothValid;
+extern meshtastic_Config_PowerConfig g_compPower;
+extern volatile bool g_compPowerValid;
 extern volatile int g_linkNodeBatt;    // the radio node's battery % (-1 unknown)
 extern volatile int g_linkRssi;        // BLE link RSSI in dBm (0 unknown)
 

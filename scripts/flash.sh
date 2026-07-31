@@ -36,6 +36,36 @@ if ! ( cd "$ROOT/firmware" && "$PIO" run -e "$ENV" -t upload --upload-port "$POR
     exit 1
 fi
 
+# Unicode font lives in its own partition (0x340000). PIO upload only writes app0,
+# so a blank/erased font partition makes every CJK glyph invisible. Ensure AUF*
+# is present; skip the ~2 MB write when already flashed.
+FONT_BIN="$ROOT/docs/unifont.bin"
+FONT_OFF=0x340000
+ESPTOOL_PY="${ESPTOOL_PY:-$HOME/.platformio/penv/bin/python}"
+ESPTOOL="${ESPTOOL:-$HOME/.platformio/packages/tool-esptoolpy/esptool.py}"
+if [ -f "$FONT_BIN" ] && [ -x "$ESPTOOL_PY" ] && [ -f "$ESPTOOL" ]; then
+    PORT="$(find_port)"
+    MAGIC_TMP="$(mktemp)"
+    if "$ESPTOOL_PY" "$ESPTOOL" --chip esp32s3 -p "$PORT" read_flash "$FONT_OFF" 4 "$MAGIC_TMP" >/dev/null 2>&1; then
+        MAGIC="$(xxd -p "$MAGIC_TMP" 2>/dev/null | tr -d '\n')"
+        rm -f "$MAGIC_TMP"
+        if [ "$MAGIC" = "41554631" ] || [ "$MAGIC" = "41554632" ]; then # AUF1 / AUF2
+            echo ">> unicode font partition ok ($MAGIC)"
+        else
+            echo ">> unicode font missing/blank (got $MAGIC) — flashing $FONT_BIN"
+            "$ESPTOOL_PY" "$ESPTOOL" --chip esp32s3 -p "$PORT" write_flash "$FONT_OFF" "$FONT_BIN" || \
+                echo "!! font flash failed — CJK will stay invisible until Settings→Font shows flash/sd"
+        fi
+    else
+        rm -f "$MAGIC_TMP"
+        echo ">> could not probe font partition — flashing $FONT_BIN"
+        "$ESPTOOL_PY" "$ESPTOOL" --chip esp32s3 -p "$(find_port)" write_flash "$FONT_OFF" "$FONT_BIN" || \
+            echo "!! font flash failed — CJK will stay invisible until Settings→Font shows flash/sd"
+    fi
+else
+    echo ">> skip font check (need docs/unifont.bin + PlatformIO esptool)"
+fi
+
 # The port re-enumerates after the flash reset; give it a moment, then kick the
 # app. On native USB the reset only takes if we open the port while the chip is
 # settled, so we retry and confirm the ROM banner rather than firing once blindly.

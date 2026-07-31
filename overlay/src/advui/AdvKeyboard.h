@@ -17,6 +17,11 @@ class AdvKeyboard : public TCA8418KeyboardBase
     static constexpr uint8_t kLongEsc = 0x1c;
     // Emitted by Fn+L: cycles input modes (EN/RU/PY/SP).
     static constexpr uint8_t kLang = 0x0e;
+    // Emitted by Ctrl+Enter: open node detail (NodeInfo) from the list/picker.
+    static constexpr uint8_t kNodeInfo = 0x0f;
+    // Emitted by Ctrl+, / Ctrl+< and Ctrl+. / Ctrl+>: master volume down / up.
+    static constexpr uint8_t kVolDown = 0x10;
+    static constexpr uint8_t kVolUp = 0x11;
 
     AdvKeyboard();
     void begin();           // init the TCA8418 over the keyboard I2C bus (GPIO 8/9)

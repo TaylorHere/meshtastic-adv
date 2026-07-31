@@ -38,6 +38,8 @@ class AdvUI : public concurrency::OSThread
         MODE_NODES,
         MODE_PICKER,
         MODE_NODE,
+        MODE_NODEINFO, // Ctrl+Enter from list: full NodeInfoLite fields
+        MODE_TRACE,    // traceroute progress / result (from Node info → T)
         MODE_COMPOSE,
         MODE_SETNAME,
         MODE_SETTINGS,
@@ -46,6 +48,7 @@ class AdvUI : public concurrency::OSThread
         MODE_EMOJI,
         MODE_NETPAGE, // WiFi / MQTT sub-settings page
         MODE_SNDPAGE, // per-SFX on/off toggles
+        MODE_MODPAGE, // local module settings
         MODE_BLESCAN, // companion: find a Meshtastic node over BLE
         MODE_BLEPIN,  // companion: enter the pairing PIN shown on the node
         MODE_BLELINK, // companion: link status (connecting/pairing/connected)
@@ -66,6 +69,9 @@ class AdvUI : public concurrency::OSThread
     void drawNodeList();
     void drawPicker();
     void drawNode();
+    void drawNodeInfo(); // detailed NodeInfoLite page
+    void drawTrace();    // traceroute progress / route result
+    void startTrace(uint32_t to); // send TRACEROUTE_APP toward `to`, open MODE_TRACE
     void drawSettings();
     void openSetting(int item); // dispatch a settings item (flat index) to its editor/picker
     void drawSetName();
@@ -74,6 +80,7 @@ class AdvUI : public concurrency::OSThread
     void drawEmoji();
     void drawNetPage();        // WiFi / MQTT sub-settings
     void drawSoundPage();      // per-SFX on/off toggles
+    void drawModPage();        // local module settings
     void drawBleScan();        // companion: node scan list
     void drawBlePin();         // companion: pairing-PIN entry
     void drawBleLink();        // companion: link status
@@ -88,11 +95,13 @@ class AdvUI : public concurrency::OSThread
 #endif
     bool applyName(); // returns true if it scheduled a reboot (frequency/channel)
     void applyLoRa(int target, int value);
+    void applyPicked(int target, int value);
     void rebuildFiltered();
     int buildNodeList(uint16_t *out, int max, const char *query);
     int buildChannels(const char *query);
     void drawChannelRow(int chIdx, int y);
     void openEntry(int s); // open the combined-list entry at index s (channel or node)
+    void openNodeInfo(int s); // Ctrl+Enter: NodeInfoLite detail for a node entry
     int firstUnreadIdx();  // ring index of the first unread message in the open thread, or -1
     void favEntry(int s, bool on);
     void handleFromRadio(const meshtastic_FromRadio &fr);
@@ -153,6 +162,8 @@ class AdvUI : public concurrency::OSThread
     int emojiSel = 0;         // emoji picker cursor (MODE_EMOJI)
     Mode emojiReturn = MODE_COMPOSE; // where ESC in the emoji picker returns
     Mode nodeReturn = MODE_NODES; // where the node view returns on ESC (home or picker)
+    int infoScroll = 0;           // first visible row on MODE_NODEINFO (settings-style spacing)
+    int traceScroll = 0;          // first visible line on MODE_TRACE result
 
     char msgBuf[200] = {0};   // compose buffer (MODE_COMPOSE)
     uint8_t msgLen = 0;
@@ -165,7 +176,7 @@ class AdvUI : public concurrency::OSThread
     // to 24 chars on save — the saved credential then never matched.
     char nameBuf[65] = {0};
     uint8_t nameLen = 0;
-    int editTarget = 0;       // MODE_SETNAME target: 0 long name, 1 short, 2 frequency, 3 channel
+    int editTarget = 0;       // MODE_SETNAME target: names, frequency, channel, clock, PSK
     Mode nameReturn = MODE_SETTINGS; // where the name editor returns on save/cancel
     int setSel = 0;           // settings-menu cursor (MODE_SETTINGS)
     int setScroll = 0;        // first visible settings row (scrollable)
@@ -176,6 +187,10 @@ class AdvUI : public concurrency::OSThread
     bool netDirty = false;    // net config changed -> save + reboot on exit
     int sndSel = 0;           // cursor within the Sound page
     int sndScroll = 0;        // first visible Sound-page row
+    int modSel = 0;           // cursor within the Modules page
+    int modScroll = 0;        // first visible Modules-page row
+    bool modDirty = false;    // module config changed -> save + reboot on exit
+    bool rebootArmed = false; // Device → Reboot: first Enter arms, second confirms
     int pickTarget = 0;       // MODE_PICKLIST: 0 = region, 1 = preset
     int pickSel = 0;          // list-picker cursor
     int pickScroll = 0;       // first visible list-picker row
