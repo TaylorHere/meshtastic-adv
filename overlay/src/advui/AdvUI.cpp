@@ -78,19 +78,44 @@ bool utf8Complete(const char *s)
     return true;
 }
 
-// List rows always prefer the short name so the column is consistent; fall back
-// to long / !id when short is empty or truncated mid-UTF-8 (common for CJK).
+// How peer names render in the node list and chat headers (Settings → Device → Names).
+enum NameStyle : uint8_t { NAME_SHORT = 0, NAME_LONG = 1, NAME_ID = 2 };
+uint8_t g_nameStyle = NAME_SHORT;
+
+// List / chat display name: Settings → Device → Names (default short).
+// Falls back through the other forms when the preferred field is empty or a
+// truncated mid-UTF-8 short (common for CJK in the 4-byte short_name slot).
 const char *nodeListName(const meshtastic_NodeInfoLite *n)
 {
-    if (n->short_name[0] && utf8Complete(n->short_name))
-        return n->short_name;
-    if (n->long_name[0] && utf8Complete(n->long_name))
-        return n->long_name;
-    if (n->long_name[0])
-        return n->long_name;
-    if (n->short_name[0])
-        return n->short_name;
-    return "";
+    static char idBuf[12];
+    if (!n)
+        return "";
+    if (g_nameStyle == NAME_ID) {
+        snprintf(idBuf, sizeof(idBuf), "!%08x", (unsigned)n->num);
+        return idBuf;
+    }
+    auto ok = [](const char *s) { return s && s[0] && utf8Complete(s); };
+    if (g_nameStyle == NAME_LONG) {
+        if (ok(n->long_name))
+            return n->long_name;
+        if (ok(n->short_name))
+            return n->short_name;
+        if (n->long_name[0])
+            return n->long_name;
+        if (n->short_name[0])
+            return n->short_name;
+    } else { // NAME_SHORT
+        if (ok(n->short_name))
+            return n->short_name;
+        if (ok(n->long_name))
+            return n->long_name;
+        if (n->short_name[0])
+            return n->short_name;
+        if (n->long_name[0])
+            return n->long_name;
+    }
+    snprintf(idBuf, sizeof(idBuf), "!%08x", (unsigned)n->num);
+    return idBuf;
 }
 
 bool isFav(const meshtastic_NodeInfoLite *n)
@@ -296,7 +321,7 @@ void playSfx(Sfx, bool = false) {}
 constexpr int kMaxMsgs = 32; // shared across all conversations; DMs are protected by the
                              // channel-first eviction (addMsg), not by size, so this stays small
                              // to keep the heap margin — a connected phone + BLE runs it thin
-constexpr int kNumSettings = 34;
+constexpr int kNumSettings = 35;
 
 // The Settings menu is two-level: the top lists sections (plus WiFi/MQTT/Radio/Sound
 // as direct entries); a section lists indices into the flat item table.
@@ -306,7 +331,7 @@ const uint8_t kSecPosition[] = {17, 24, 25, 26};
 const uint8_t kSecChannels[] = {20, 21, 22, 23};
 const uint8_t kSecBluetooth[] = {27};
 const uint8_t kSecPower[] = {28, 29};
-const uint8_t kSecDevice[] = {10, 16, 18, 13, 15, 30, 31, 32};
+const uint8_t kSecDevice[] = {10, 16, 18, 34, 13, 15, 30, 31, 32};
 constexpr int kTopCount = 12;
 const uint8_t kModFields[] = {
 #if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
@@ -1518,6 +1543,8 @@ const EnumOpt kScreenOpts[] = {{"15 s", 15}, {"30 s", 30}, {"1 min", 60}, {"5 mi
 // rest are single-criterion. Unread stays pinned on top in every mode.
 const EnumOpt kSortOpts[] = {{"Smart", 0}, {"Last heard", 1}, {"Name", 2}, {"Hops", 3}};
 constexpr int kSortCount = (int)(sizeof(kSortOpts) / sizeof(kSortOpts[0]));
+const EnumOpt kNameStyleOpts[] = {{"Short", 0}, {"Long", 1}, {"ID", 2}};
+constexpr int kNameStyleCount = (int)(sizeof(kNameStyleOpts) / sizeof(kNameStyleOpts[0]));
 // Node-list filter (AND'd with the type-to-search query). Online = heard in the
 // last 2 h, matching the engine's getNumOnlineMeshNodes() window.
 const EnumOpt kFilterOpts[] = {{"All", 0}, {"Online", 1}, {"LoRa", 2},
@@ -1617,6 +1644,7 @@ void saveUiCfg()
     f.write((uint8_t *)&g_sfxMask, 2); // per-SFX enable bits (Settings → Sound)
     f.write(&g_nodeFilter, 1);         // node-list filter (All / Online / …)
     f.write(&g_sfxVol, 1);            // master volume 0..10
+    f.write(&g_nameStyle, 1);         // Device → Names (Short / Long / ID)
     f.close();
 }
 
@@ -1646,6 +1674,9 @@ void loadUiCfg()
     // Older files lack the volume byte — keep stock-equivalent default (4 → 0.2).
     if (f.read(&v, 1) == 1 && v <= 10)
         g_sfxVol = v;
+    // Older files lack the name-style byte — keep Short.
+    if (f.read(&v, 1) == 1 && v < kNameStyleCount)
+        g_nameStyle = v;
     f.close();
 }
 const EnumOpt kRoleOpts2[] = {{"Client", 0},      {"Client Mute", 1}, {"Client Hidden", 8},
@@ -1719,6 +1750,7 @@ PickList pickListFor(int target)
     case 1: return {kPresetOpts, kPresetCount, "Preset"};
     case 2: return {kUtcOpts, kUtcCount, "UTC offset"};
     case 10: return {kSortOpts, kSortCount, "Node sort"};
+    case 18: return {kNameStyleOpts, kNameStyleCount, "Names"};
     case 4: return {kScreenOpts, kScreenCount, "Screen off"};
     case 5: return {kRoleOpts2, kRoleCount, "Role"};
     case 6: return {kHopOpts, kHopCount, "Hop limit"};
@@ -2883,16 +2915,20 @@ void sanitizeDisplay(char *s)
     strcpy(s, out);
 }
 
-// Short name of a node for compact labels (channel senders, reaction lines);
-// falls back to the node-number tail when unknown or nothing drawable remains.
+// Short / preferred display name of a node for compact labels (channel senders,
+// reaction lines, headers). Honours Settings → Device → Names; falls back to
+// the node-number tail when unknown.
 void shortNameOf(uint32_t num, char *out, size_t cap)
 {
     meshtastic_NodeInfoLite *n = nodeByNum(num);
-    if (n && n->short_name[0]) {
-        snprintf(out, cap, "%s", n->short_name);
-        sanitizeDisplay(out);
-        if (out[0])
-            return;
+    if (n) {
+        const char *nm = nodeListName(n);
+        if (nm && nm[0]) {
+            snprintf(out, cap, "%s", nm);
+            sanitizeDisplay(out);
+            if (out[0])
+                return;
+        }
     }
     snprintf(out, cap, "%04x", (unsigned)(num & 0xFFFF));
 }
@@ -3064,18 +3100,16 @@ uint32_t sendTracePacket(uint32_t to)
 
 // --- Node-menu mesh actions (Ctrl+Enter → list → result page) -------------------
 enum NodeAct : uint8_t {
-    NA_VIEW = 0,
+    NA_INFO = 0, // view local DB + request refresh (R retries on the page)
     NA_TRACE,
     NA_TELEM,
-    NA_REQINFO,
     NA_NBR,
     NA_XLOC,
     NA_XINFO,
     NA_COUNT
 };
 const char *const kNodeActLabel[NA_COUNT] = {
-    "View node info", "Trace route", "Request telemetry", "Request node info",
-    "Request neighbors", "Exchange location", "Exchange node info",
+    "Node info", "Trace route", "Request telemetry", "Request neighbors", "Exchange location", "Exchange node info",
 };
 
 enum ActUi : uint8_t { ACT_IDLE = 0, ACT_WAIT, ACT_DONE, ACT_ERR };
@@ -3242,21 +3276,31 @@ void AdvUI::requestTelemetry(uint32_t to)
 
 void AdvUI::requestNodeInfo(uint32_t to)
 {
-    actKind = NA_REQINFO;
+    // Same screen as "view": show the local snapshot immediately, and ask the
+    // mesh for a fresh User so names/flags refresh when the reply lands.
+    infoScroll = 0;
+    mode = MODE_NODEINFO;
+    actKind = NA_INFO;
     g_actTarget = to;
     g_actErr[0] = 0;
     g_actPktId = 0;
     g_actStartMs = millis();
+    if (!to || to == myNodeNum()) {
+        g_actState = ACT_IDLE; // nothing to request from self / invalid
+        return;
+    }
     g_actState = ACT_WAIT;
     meshtastic_User u = meshtastic_User_init_zero;
     uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_NODEINFO_APP, &meshtastic_User_msg, &u);
-    if (!id)
-        finishActFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
-    else {
-        g_actPktId = id;
-        playSfx(SFX_SEND);
+    if (!id) {
+        g_actState = ACT_ERR;
+        snprintf(g_actErr, sizeof(g_actErr), "%s",
+                 g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
+        playSfx(SFX_ERROR);
+        return;
     }
-    mode = MODE_ACTRESULT;
+    g_actPktId = id;
+    playSfx(SFX_SEND);
 }
 
 void AdvUI::exchangeNodeInfo(uint32_t to)
@@ -3344,9 +3388,8 @@ void AdvUI::startNeighborReq(uint32_t to)
 void AdvUI::runNodeAction(int act)
 {
     uint32_t to = selectedNum;
-    if (act == NA_VIEW) {
-        infoScroll = 0;
-        mode = MODE_NODEINFO;
+    if (act == NA_INFO) {
+        requestNodeInfo(to);
         return;
     }
     if (act == NA_TRACE) {
@@ -3362,7 +3405,6 @@ void AdvUI::runNodeAction(int act)
     }
     switch (act) {
     case NA_TELEM: requestTelemetry(to); break;
-    case NA_REQINFO: requestNodeInfo(to); break;
     case NA_NBR: startNeighborReq(to); break;
     case NA_XLOC: exchangeLocation(to); break;
     case NA_XINFO: exchangeNodeInfo(to); break;
@@ -3806,9 +3848,14 @@ int AdvUI::buildNodeList(uint16_t *out, int max, const char *query)
             if (!companionPassesFilter(c))
                 continue;
             if (query && query[0]) {
-                const char *name = c.longName[0] ? c.longName : c.shortName;
-                if (!ciContains(name[0] ? name : "", query))
-                    continue;
+                // Match either name form so search still works when display is Short/ID.
+                if (!ciContains(c.longName[0] ? c.longName : "", query) &&
+                    !ciContains(c.shortName[0] ? c.shortName : "", query)) {
+                    char id[12];
+                    snprintf(id, sizeof(id), "!%08x", (unsigned)c.num);
+                    if (!ciContains(id, query))
+                        continue;
+                }
             }
             out[count++] = (uint16_t)i;
         }
@@ -3833,8 +3880,11 @@ int AdvUI::buildNodeList(uint16_t *out, int max, const char *query)
         if (!nodePassesFilter(node))
             continue;
         if (query && query[0]) {
-            const char *name = nodeName(node);
-            if (!ciContains(name[0] ? name : "", query))
+            const char *name = nodeListName(node);
+            char id[12];
+            snprintf(id, sizeof(id), "!%08x", (unsigned)node->num);
+            if (!ciContains(name[0] ? name : "", query) && !ciContains(node->long_name, query) &&
+                !ciContains(node->short_name, query) && !ciContains(id, query))
                 continue;
         }
         out[count++] = (uint16_t)i;
@@ -4481,6 +4531,18 @@ void AdvUI::drawNodeInfo()
     g->setTextColor(0x07FF);
     g->setCursor(4, 3);
     g->print("Node info");
+    if (g_actState == ACT_WAIT && g_actTarget == selectedNum && actKind == NA_INFO) {
+        g->setTextColor(0xFFE0);
+        g->setCursor(238 - g->textWidth("…"), 3);
+        g->print("…"); // refresh in flight
+    } else if (g_actState == ACT_ERR && g_actTarget == selectedNum && actKind == NA_INFO && g_actErr[0]) {
+        g->setTextColor(0xF800);
+        char err[20];
+        snprintf(err, sizeof(err), "%s", g_actErr);
+        fitWidth(g, err, 100);
+        g->setCursor(238 - g->textWidth(err), 3);
+        g->print(err);
+    }
     g->drawFastHLine(0, 13, 240, 0x39C7);
 
     if (!n) {
@@ -4614,7 +4676,7 @@ void AdvUI::drawNodeInfo()
         }
     }
 
-    drawFooter(g, "ESC back  ENTER chat");
+    drawFooter(g, "ESC back  ENTER chat  R retry");
     if (haveCanvas)
         canvas.pushSprite(0, 0);
 }
@@ -4743,7 +4805,7 @@ void AdvUI::drawActResult()
                 g->setCursor(6, y);
                 g->print("(no metrics in DB yet)");
             }
-        } else if ((actKind == NA_REQINFO || actKind == NA_XINFO) && n) {
+        } else if ((actKind == NA_INFO || actKind == NA_XINFO) && n) {
             g->setFont(&lgfx::fonts::Font0);
             g->setTextColor(0xFFFF);
             g->setCursor(6, y);
@@ -5695,7 +5757,8 @@ void AdvUI::drawSettings()
         "Name", "Short", "Region", "Preset", "Slot", "Frequency", "Role", "Hops", "Power", "Rebroadcast",
         "UTC", "Network", "MQTT", "Screen", "Radio", "Font", "Clock", "GPS", "Sort", "Sound",
         "ChanName", "ChanPSK", "Uplink", "Downlink", "PosBcast", "PosSmart", "GpsUpdate",
-        "Bluetooth", "Power save", "Wait Bluetooth", "Buzzer", "NodeInfo", "Reboot", "Modules"};
+        "Bluetooth", "Power save", "Wait Bluetooth", "Buzzer", "NodeInfo", "Reboot", "Modules",
+        "Names"};
     char vals[kNumSettings][24] = {};
     if (g_radioCompanion) { // rows 0-5 show (and remote-admin edit) the linked node
         meshtastic_NodeInfoLite *me = g_linkMyNode ? nodeByNum(g_linkMyNode) : nullptr;
@@ -5789,6 +5852,7 @@ void AdvUI::drawSettings()
         strcpy(vals[17], pc.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? "on" : "off");
     }
     strcpy(vals[18], kSortOpts[g_nodeSort < kSortCount ? g_nodeSort : 0].name);
+    strcpy(vals[34], kNameStyleOpts[g_nameStyle < kNameStyleCount ? g_nameStyle : 0].name);
     {
         int on = 0;
         for (int i = 0; i < kSfxCount; i++)
@@ -7021,6 +7085,11 @@ void AdvUI::openSetting(int item)
         pickSel = optIndex(kSortOpts, kSortCount, (int)g_nodeSort);
         pickScroll = 0;
         mode = MODE_PICKLIST;
+    } else if (item == 34) { // display names: Short / Long / ID
+        pickTarget = 18;
+        pickSel = optIndex(kNameStyleOpts, kNameStyleCount, (int)g_nameStyle);
+        pickScroll = 0;
+        mode = MODE_PICKLIST;
     } else if (item == 16) { // manual clock -> HH:MM entry (applied in applyName)
         editTarget = 4;
         nameBuf[0] = 0;
@@ -7539,6 +7608,10 @@ void AdvUI::handleKey(char ch)
                 g_nodeSort = (uint8_t)kSortOpts[pickSel].value;
                 saveUiCfg();
                 mode = MODE_SETTINGS;
+            } else if (pickTarget == 18) { // Device → Names
+                g_nameStyle = (uint8_t)kNameStyleOpts[pickSel].value;
+                saveUiCfg();
+                mode = MODE_SETTINGS;
             } else if (pickTarget == 4) { // screen auto-off: applied live, persisted with msgs
                 g_screenOffSec = kScreenOpts[pickSel].value;
                 g_msgsDirty = true;
@@ -7599,6 +7672,7 @@ void AdvUI::handleKey(char ch)
 
     if (mode == MODE_NODEINFO) {
         if (esc) {
+            g_actState = ACT_IDLE;
             mode = MODE_NODEMENU;
             return;
         }
@@ -7611,6 +7685,10 @@ void AdvUI::handleKey(char ch)
             const int maxRows = (124 - 15) / 15;
             if (infoNumRows > maxRows && infoScroll < infoNumRows - maxRows)
                 infoScroll++;
+            return;
+        }
+        if (c == 'r' || c == 'R') {
+            requestNodeInfo(selectedNum); // re-ask the mesh; page stays open
             return;
         }
         if (enter) {
@@ -8504,7 +8582,8 @@ int32_t AdvUI::runOnce()
     // scan hits, link counters), or the ~10 s refresh for battery %/ages. Idle
     // frames cost a full 32 KB render + SPI push at 5 Hz otherwise.
     bool liveScreen = !splashDone || mode == MODE_BLESCAN || mode == MODE_BLELINK || mode == MODE_TRACE ||
-                      mode == MODE_NEIGHBORS || mode == MODE_ACTRESULT;
+                      mode == MODE_NEIGHBORS || mode == MODE_ACTRESULT ||
+                      (mode == MODE_NODEINFO && g_actState == ACT_WAIT);
     if (!(uiDirty || liveScreen || mode != lastDrawnMode || millis() - lastDrawMs > 10000)) {
 #ifdef HAS_I2S
         if (g_sfxPlaying)
