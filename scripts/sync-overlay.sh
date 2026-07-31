@@ -121,6 +121,13 @@ if [ -f "$AT" ] && ! grep -q 'advui-inject-setgain' "$AT"; then
   echo "injected advui setGain into AudioThread.h"
 fi
 
+# AudioThread: self-pump RTTTL at ~20 ms so tones stay smooth while the UI is
+# idle/dark (AdvUI alone only ticks every 200 ms with the screen off).
+if [ -f "$AT" ] && ! grep -q 'advui-inject-rtttl-pump' "$AT"; then
+  git -C "$FW" apply "$ROOT/overlay/patches/audiothread-rtttl-pump.patch"
+  echo "injected advui RTTTL pump into AudioThread.h"
+fi
+
 # main.cpp: after NodeDB loads prefs and before Bluetooth memory may be released,
 # park the phone peripheral when companion mode is selected so PowerFSM never
 # starts NimbleBluetooth on top of the heap the central link needs.

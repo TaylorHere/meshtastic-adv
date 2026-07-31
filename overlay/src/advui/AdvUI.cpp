@@ -2017,19 +2017,21 @@ int drawBattery(lgfx::LGFXBase *g, int right, int y)
 }
 
 // Delivery-status glyph for an outgoing message, drawn at the right of its line.
+// Kept compact (~7px) so wrap doesn't need a wide ACK reserve — CJK lines already
+// spend most of the row on Unifont glyphs.
 void drawMsgStatus(lgfx::LGFXBase *g, int x, int y, uint8_t status)
 {
     if (status == MSG_SENDING) {
-        g->fillCircle(x + 6, y + 6, 2, 0xFFE0); // yellow dot: in flight
+        g->fillCircle(x + 3, y + 6, 2, 0xFFE0); // yellow dot: in flight
     } else if (status == MSG_DELIVERED) {
-        g->drawLine(x + 2, y + 6, x + 5, y + 9, 0x07E0); // green check: acked
-        g->drawLine(x + 5, y + 9, x + 12, y + 2, 0x07E0);
+        g->drawLine(x + 1, y + 6, x + 3, y + 8, 0x07E0); // compact green check: acked
+        g->drawLine(x + 3, y + 8, x + 7, y + 3, 0x07E0);
     } else if (status == MSG_SENT) {
-        g->drawLine(x + 2, y + 6, x + 5, y + 9, 0x07FF); // cyan check: broadcast sent (no ack)
-        g->drawLine(x + 5, y + 9, x + 12, y + 2, 0x07FF);
+        g->drawLine(x + 1, y + 6, x + 3, y + 8, 0x07FF); // compact cyan check: sent (no ack)
+        g->drawLine(x + 3, y + 8, x + 7, y + 3, 0x07FF);
     } else if (status == MSG_FAILED) {
-        g->drawLine(x + 3, y + 2, x + 11, y + 10, 0xF800); // red x: failed
-        g->drawLine(x + 11, y + 2, x + 3, y + 10, 0xF800);
+        g->drawLine(x + 1, y + 3, x + 7, y + 9, 0xF800); // compact red x
+        g->drawLine(x + 7, y + 3, x + 1, y + 9, 0xF800);
     }
 }
 
@@ -2680,6 +2682,33 @@ int emoteMatch(const char *s, const graphics::Emote **em)
 
 uint32_t utf8Cp(const char *s, int len);
 bool cpInvisible(uint32_t cp);
+bool flashFontCovers(uint32_t cp);
+
+// Pixel advance for one token (stock emoji bitmap, Unifont CJK, or current font glyph).
+// Shared by wrapLine / lineWidthEmotes / printLineEmotes so wrap never under-counts CJK.
+int tokenAdvance(lgfx::LGFXBase *g, const char *s, int tlen, const graphics::Emote *em)
+{
+    if (em)
+        return em->width + 2;
+    char cb[5];
+    int k = 0;
+    for (; k < tlen && s[k]; k++)
+        cb[k] = s[k];
+    cb[k] = 0;
+    uint32_t cp = utf8Cp(cb, k);
+    if (cpInvisible(cp))
+        return 0;
+    // CJK / other BMP: Unifont widths (typically 16, sometimes 8). Never use
+    // cyrFont textWidth here — that font only covers ASCII+Cyrillic and reports
+    // a narrow tofu advance for Hanzi, so wrap would overflow into the ACK column.
+    if (!flashFontCovers(cp)) {
+        int gw = sdGlyphWidth(cp);
+        if (gw)
+            return gw + 1;
+        return 16 + 1; // font missing: reserve fullwidth so we still don't overflow
+    }
+    return g->textWidth(cb);
+}
 
 // Copies the leading run of `s` that fits `maxW` px in the current font into `out`
 // (breaking at a space when the line overflows), and returns how many bytes of `s`
@@ -2692,17 +2721,7 @@ int wrapLine(lgfx::LGFXBase *g, const char *s, int maxW, char *out, int outCap)
         const graphics::Emote *em = nullptr;
         int elen = emoteMatch(s + consumed, &em);
         int tlen = elen > 0 ? elen : utf8Len((unsigned char)s[consumed]);
-        int tw;
-        if (elen > 0) {
-            tw = em->width + 2;
-        } else {
-            char cb[5];
-            int k = 0;
-            for (; k < tlen && s[consumed + k]; k++)
-                cb[k] = s[consumed + k];
-            cb[k] = 0;
-            tw = cpInvisible(utf8Cp(cb, k)) ? 0 : g->textWidth(cb);
-        }
+        int tw = tokenAdvance(g, s + consumed, tlen, elen > 0 ? em : nullptr);
         if (consumed > 0 && w + tw > maxW)
             break; // doesn't fit -> wrap here
         if (consumed + tlen > outCap - 1)
@@ -2758,23 +2777,9 @@ int lineWidthEmotes(lgfx::LGFXBase *g, const char *s)
     while (*s) {
         const graphics::Emote *em = nullptr;
         int elen = emoteMatch(s, &em);
-        if (elen > 0 && em) {
-            w += em->width + 2;
-            s += elen;
-        } else {
-            int tlen = utf8Len((unsigned char)s[0]);
-            char cb[5];
-            int k = 0;
-            for (; k < tlen && s[k]; k++)
-                cb[k] = s[k];
-            cb[k] = 0;
-            uint32_t cp = utf8Cp(cb, k);
-            if (!cpInvisible(cp)) {
-                int gw = !flashFontCovers(cp) ? sdGlyphWidth(cp) : 0;
-                w += gw ? gw + 1 : g->textWidth(cb);
-            }
-            s += k;
-        }
+        int tlen = elen > 0 ? elen : utf8Len((unsigned char)s[0]);
+        w += tokenAdvance(g, s, tlen, elen > 0 ? em : nullptr);
+        s += tlen;
     }
     return w;
 }
@@ -4480,7 +4485,7 @@ void AdvUI::drawNode()
         // message's LAST line, so long messages keep it visible. We build the wrapped
         // lines into a ring and render only the last `maxLines` of them.
         struct DLine {
-            char text[40];
+            char text[64];    // UTF-8: CJK/emoji need more bytes than Latin for the same pixel width
             uint16_t color;
             bool last;        // final line of its message (draws the status marker)
             int16_t msgIdx;   // g_msgs ring index (-1: quote/reaction decoration)
@@ -7853,8 +7858,16 @@ int32_t AdvUI::runOnce()
     if (!screenOn) {
         if (splashDone && !sleepable && g_screenOffSec > 0)
             screenWake(); // e.g. the pairing PIN screen opened while dark
-        else
+        else {
+#ifdef HAS_I2S
+            // RTTTL is advanced by isPlaying()/loop(); 200 ms idle ticks underrun
+            // the I2S buffer (choppy ringtone while pocket-dark). Keep the fast
+            // cadence for the whole nag window so replays also start on time.
+            if (g_sfxPlaying || g_sfxNagUntil)
+                return 20;
+#endif
             return 200;
+        }
     }
 
     // Redraw only when something changed: a key, a handled packet, a mode flip
