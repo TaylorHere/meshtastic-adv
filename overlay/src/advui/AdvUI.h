@@ -37,9 +37,12 @@ class AdvUI : public concurrency::OSThread
         MODE_CHATS, // home: recent conversations with previews
         MODE_NODES,
         MODE_PICKER,
-        MODE_NODE,
-        MODE_NODEINFO, // Ctrl+Enter from list: full NodeInfoLite fields
-        MODE_TRACE,    // traceroute progress / result (from Node info → T)
+        MODE_NODE,     // conversation / compose thread
+        MODE_NODEMENU, // Ctrl+Enter from list: node actions (info / trace / requests)
+        MODE_NODEINFO, // View node info (from the action menu)
+        MODE_TRACE,    // traceroute progress / result
+        MODE_NEIGHBORS, // NeighborInfo reply list
+        MODE_ACTRESULT, // waiting / result for telemetry, requests, exchanges
         MODE_COMPOSE,
         MODE_SETNAME,
         MODE_SETTINGS,
@@ -69,9 +72,18 @@ class AdvUI : public concurrency::OSThread
     void drawNodeList();
     void drawPicker();
     void drawNode();
-    void drawNodeInfo(); // detailed NodeInfoLite page
-    void drawTrace();    // traceroute progress / route result
-    void startTrace(uint32_t to); // send TRACEROUTE_APP toward `to`, open MODE_TRACE
+    void drawNodeMenu();   // Ctrl+Enter: list of node actions
+    void drawNodeInfo();   // View node info (local DB snapshot)
+    void drawTrace();      // traceroute progress / route result
+    void drawNeighbors();  // NeighborInfo reply list
+    void drawActResult();  // waiting / done / error for mesh requests
+    void startTrace(uint32_t to);
+    void startNeighborReq(uint32_t to);
+    void runNodeAction(int act); // dispatch a MODE_NODEMENU selection
+    void requestTelemetry(uint32_t to);
+    void requestNodeInfo(uint32_t to);
+    void exchangeNodeInfo(uint32_t to);
+    void exchangeLocation(uint32_t to);
     void drawSettings();
     void openSetting(int item); // dispatch a settings item (flat index) to its editor/picker
     void drawSetName();
@@ -101,7 +113,7 @@ class AdvUI : public concurrency::OSThread
     int buildChannels(const char *query);
     void drawChannelRow(int chIdx, int y);
     void openEntry(int s); // open the combined-list entry at index s (channel or node)
-    void openNodeInfo(int s); // Ctrl+Enter: NodeInfoLite detail for a node entry
+    void openNodeMenu(int s); // Ctrl+Enter: action menu for a node entry
     int firstUnreadIdx();  // ring index of the first unread message in the open thread, or -1
     void favEntry(int s, bool on);
     void handleFromRadio(const meshtastic_FromRadio &fr);
@@ -162,7 +174,13 @@ class AdvUI : public concurrency::OSThread
     int emojiSel = 0;         // emoji picker cursor (MODE_EMOJI)
     Mode emojiReturn = MODE_COMPOSE; // where ESC in the emoji picker returns
     Mode nodeReturn = MODE_NODES; // where the node view returns on ESC (home or picker)
-    int infoScroll = 0;           // first visible row on MODE_NODEINFO (settings-style spacing)
+    int infoScroll = 0;           // first visible row on MODE_NODEINFO
+    int nbrScroll = 0;            // first visible row on MODE_NEIGHBORS
+    int infoNumRows = 0;          // row count from last drawNodeInfo (for scroll clamp)
+    int actSel = 0;               // cursor on MODE_NODEMENU
+    int actScroll = 0;            // first visible row on MODE_NODEMENU
+    uint8_t actKind = 0;          // which request MODE_ACTRESULT is showing
+    Mode menuReturn = MODE_NODES; // where MODE_NODEMENU returns (nodes or picker)
     int traceScroll = 0;          // first visible line on MODE_TRACE result
 
     char msgBuf[200] = {0};   // compose buffer (MODE_COMPOSE)

@@ -21,6 +21,11 @@
 #include "graphics/emotes.h" // UTF-8 -> bitmap emoji table (forced in via EmotesData.cpp)
 #include "main.h" // audioThread (I2S beep)
 #include "modules/NodeInfoModule.h"
+#include "modules/PositionModule.h"
+#include "mesh/generated/meshtastic/telemetry.pb.h"
+#if !MESHTASTIC_EXCLUDE_NEIGHBORINFO
+#include "modules/NeighborInfoModule.h"
+#endif
 #if HAS_WIFI
 #include "mesh/wifi/WiFiAPClient.h" // getWifiDisconnectReason()
 #include <WiFi.h>                    // live WiFi.status()/localIP()/RSSI() for the settings page
@@ -3057,7 +3062,313 @@ uint32_t sendTracePacket(uint32_t to)
     return id;
 }
 
+// --- Node-menu mesh actions (Ctrl+Enter → list → result page) -------------------
+enum NodeAct : uint8_t {
+    NA_VIEW = 0,
+    NA_TRACE,
+    NA_TELEM,
+    NA_REQINFO,
+    NA_NBR,
+    NA_XLOC,
+    NA_XINFO,
+    NA_COUNT
+};
+const char *const kNodeActLabel[NA_COUNT] = {
+    "View node info", "Trace route", "Request telemetry", "Request node info",
+    "Request neighbors", "Exchange location", "Exchange node info",
+};
+
+enum ActUi : uint8_t { ACT_IDLE = 0, ACT_WAIT, ACT_DONE, ACT_ERR };
+constexpr uint32_t kActTimeoutMs = 30000;
+uint8_t g_actState = ACT_IDLE;
+uint32_t g_actPktId = 0;
+uint32_t g_actStartMs = 0;
+uint32_t g_actTarget = 0;
+char g_actErr[40] = {0};
+
+enum NbrUi : uint8_t { NBR_IDLE = 0, NBR_WAIT, NBR_DONE, NBR_ERR };
+constexpr uint32_t kNbrTimeoutMs = 30000;
+uint8_t g_nbrState = NBR_IDLE;
+uint32_t g_nbrTarget = 0;
+uint32_t g_nbrPktId = 0;
+uint32_t g_nbrStartMs = 0;
+meshtastic_NeighborInfo g_nbrInfo = meshtastic_NeighborInfo_init_zero;
+char g_nbrErr[40] = {0};
+
+void finishActFail(const char *why)
+{
+    g_actState = ACT_ERR;
+    snprintf(g_actErr, sizeof(g_actErr), "%s", why);
+    playSfx(SFX_ERROR);
+}
+
+void finishActOk()
+{
+    g_actState = ACT_DONE;
+    playSfx(SFX_CONFIRM);
+}
+
+uint8_t channelForNode(uint32_t to)
+{
+    if (nodeDB)
+        return nodeDB->getMeshNodeChannel(to);
+    return 0;
+}
+
+uint32_t sendAppProtobuf(uint32_t to, meshtastic_PortNum port, const pb_msgdesc_t *fields, const void *msg, bool wantAck = true)
+{
+    if (!to || to == NODENUM_BROADCAST)
+        return 0;
+    uint8_t ch = channelForNode(to);
+    if (g_radioCompanion) {
+        if (g_linkState != BLE_CONNECTED)
+            return 0;
+        meshtastic_ToRadio t = meshtastic_ToRadio_init_default;
+        t.which_payload_variant = meshtastic_ToRadio_packet_tag;
+        meshtastic_MeshPacket &p = t.packet;
+        p.id = (uint32_t)esp_random();
+        if (!p.id)
+            p.id = 1;
+        p.to = to;
+        p.channel = ch;
+        p.want_ack = wantAck;
+        p.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+        p.decoded.portnum = port;
+        p.decoded.want_response = true;
+        p.decoded.payload.size =
+            pb_encode_to_bytes(p.decoded.payload.bytes, sizeof(p.decoded.payload.bytes), fields, msg);
+        uint8_t buf[380];
+        size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &t);
+        if (!len || !bleQueueToRadio(buf, (uint16_t)len))
+            return 0;
+        return p.id;
+    }
+    if (!router || !service)
+        return 0;
+    meshtastic_MeshPacket *p = router->allocForSending();
+    if (!p)
+        return 0;
+    p->to = to;
+    p->channel = ch;
+    p->want_ack = wantAck;
+    p->decoded.portnum = port;
+    p->decoded.want_response = true;
+    p->decoded.payload.size =
+        pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes), fields, msg);
+    uint32_t id = p->id;
+    service->sendToMesh(p, RX_SRC_USER);
+    return id;
+}
+
+void finishNbrFail(const char *why)
+{
+    g_nbrState = NBR_ERR;
+    snprintf(g_nbrErr, sizeof(g_nbrErr), "%s", why);
+    playSfx(SFX_ERROR);
+}
+
+void handleNeighborPacket(const meshtastic_MeshPacket &p)
+{
+    if (g_nbrState != NBR_WAIT)
+        return;
+    if (p.decoded.portnum != meshtastic_PortNum_NEIGHBORINFO_APP)
+        return;
+    if (g_nbrPktId && p.decoded.request_id && p.decoded.request_id != g_nbrPktId)
+        return;
+    if (p.from != g_nbrTarget && !(g_nbrPktId && p.decoded.request_id == g_nbrPktId))
+        return;
+
+    meshtastic_NeighborInfo ni = meshtastic_NeighborInfo_init_zero;
+    if (!pb_decode_from_bytes(p.decoded.payload.bytes, p.decoded.payload.size, &meshtastic_NeighborInfo_msg, &ni)) {
+        finishNbrFail("Bad reply");
+        return;
+    }
+    g_nbrInfo = ni;
+    g_nbrState = NBR_DONE;
+    playSfx(SFX_CONFIRM);
+}
+
+void handleNbrRoutingFail(uint32_t reqId, uint8_t err)
+{
+    if (g_nbrState != NBR_WAIT || !g_nbrPktId || reqId != g_nbrPktId)
+        return;
+    char why[40];
+    snprintf(why, sizeof(why), "Failed: %s", errName(err));
+    finishNbrFail(why);
+}
+
+void handleActRoutingFail(uint32_t reqId, uint8_t err)
+{
+    if (g_actState != ACT_WAIT || !g_actPktId || reqId != g_actPktId)
+        return;
+    char why[40];
+    snprintf(why, sizeof(why), "Failed: %s", errName(err));
+    finishActFail(why);
+}
+
+void handleActReply(const meshtastic_MeshPacket &p)
+{
+    if (g_actState != ACT_WAIT || p.from != g_actTarget)
+        return;
+    if (g_actPktId && p.decoded.request_id && p.decoded.request_id != g_actPktId)
+        return;
+    meshtastic_PortNum port = p.decoded.portnum;
+    if (port == meshtastic_PortNum_TELEMETRY_APP || port == meshtastic_PortNum_NODEINFO_APP ||
+        port == meshtastic_PortNum_POSITION_APP)
+        finishActOk();
+}
+
 } // namespace
+
+void AdvUI::requestTelemetry(uint32_t to)
+{
+    actKind = NA_TELEM;
+    g_actTarget = to;
+    g_actErr[0] = 0;
+    g_actPktId = 0;
+    g_actStartMs = millis();
+    g_actState = ACT_WAIT;
+    meshtastic_Telemetry t = meshtastic_Telemetry_init_zero;
+    t.which_variant = meshtastic_Telemetry_device_metrics_tag;
+    uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_TELEMETRY_APP, &meshtastic_Telemetry_msg, &t);
+    if (!id)
+        finishActFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
+    else {
+        g_actPktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_ACTRESULT;
+}
+
+void AdvUI::requestNodeInfo(uint32_t to)
+{
+    actKind = NA_REQINFO;
+    g_actTarget = to;
+    g_actErr[0] = 0;
+    g_actPktId = 0;
+    g_actStartMs = millis();
+    g_actState = ACT_WAIT;
+    meshtastic_User u = meshtastic_User_init_zero;
+    uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_NODEINFO_APP, &meshtastic_User_msg, &u);
+    if (!id)
+        finishActFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
+    else {
+        g_actPktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_ACTRESULT;
+}
+
+void AdvUI::exchangeNodeInfo(uint32_t to)
+{
+    actKind = NA_XINFO;
+    g_actTarget = to;
+    g_actErr[0] = 0;
+    g_actPktId = 0;
+    g_actStartMs = millis();
+    g_actState = ACT_WAIT;
+    if (!g_radioCompanion && nodeInfoModule) {
+        nodeInfoModule->sendOurNodeInfo(to, true, channelForNode(to), true);
+        g_actPktId = 0;
+        playSfx(SFX_SEND);
+        mode = MODE_ACTRESULT;
+        return;
+    }
+    uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_NODEINFO_APP, &meshtastic_User_msg, &owner);
+    if (!id)
+        finishActFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
+    else {
+        g_actPktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_ACTRESULT;
+}
+
+void AdvUI::exchangeLocation(uint32_t to)
+{
+    actKind = NA_XLOC;
+    g_actTarget = to;
+    g_actErr[0] = 0;
+    g_actPktId = 0;
+    g_actStartMs = millis();
+    g_actState = ACT_WAIT;
+    if (!g_radioCompanion && positionModule) {
+        positionModule->sendOurPosition(to, true, channelForNode(to));
+        g_actPktId = 0;
+        playSfx(SFX_SEND);
+        mode = MODE_ACTRESULT;
+        return;
+    }
+    meshtastic_Position pos = localPosition;
+    uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_POSITION_APP, &meshtastic_Position_msg, &pos);
+    if (!id)
+        finishActFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Send failed");
+    else {
+        g_actPktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_ACTRESULT;
+}
+
+void AdvUI::startNeighborReq(uint32_t to)
+{
+    if (!to || to == NODENUM_BROADCAST || to == myNodeNum()) {
+        g_nbrTarget = to;
+        g_nbrInfo = meshtastic_NeighborInfo_init_zero;
+        finishNbrFail(to == myNodeNum() ? "Cannot ask self" : "Invalid node");
+        nbrScroll = 0;
+        mode = MODE_NEIGHBORS;
+        return;
+    }
+    g_nbrTarget = to;
+    g_nbrInfo = meshtastic_NeighborInfo_init_zero;
+    g_nbrErr[0] = 0;
+    g_nbrPktId = 0;
+    g_nbrStartMs = millis();
+    g_nbrState = NBR_WAIT;
+    nbrScroll = 0;
+    meshtastic_NeighborInfo req = meshtastic_NeighborInfo_init_zero;
+    req.neighbors_count = 1;
+    req.neighbors[0].node_id = 0;
+    req.neighbors[0].snr = 0;
+    uint32_t id = sendAppProtobuf(to, meshtastic_PortNum_NEIGHBORINFO_APP, &meshtastic_NeighborInfo_msg, &req);
+    if (!id)
+        finishNbrFail(g_radioCompanion && g_linkState != BLE_CONNECTED ? "BLE not linked" : "Failed to send");
+    else {
+        g_nbrPktId = id;
+        playSfx(SFX_SEND);
+    }
+    mode = MODE_NEIGHBORS;
+}
+
+void AdvUI::runNodeAction(int act)
+{
+    uint32_t to = selectedNum;
+    if (act == NA_VIEW) {
+        infoScroll = 0;
+        mode = MODE_NODEINFO;
+        return;
+    }
+    if (act == NA_TRACE) {
+        startTrace(to);
+        return;
+    }
+    if (!to || to == myNodeNum()) {
+        actKind = (uint8_t)act;
+        g_actTarget = to;
+        finishActFail(to == myNodeNum() ? "Not for self" : "Invalid node");
+        mode = MODE_ACTRESULT;
+        return;
+    }
+    switch (act) {
+    case NA_TELEM: requestTelemetry(to); break;
+    case NA_REQINFO: requestNodeInfo(to); break;
+    case NA_NBR: startNeighborReq(to); break;
+    case NA_XLOC: exchangeLocation(to); break;
+    case NA_XINFO: exchangeNodeInfo(to); break;
+    default: break;
+    }
+}
 
 AdvUI::AdvUI() : concurrency::OSThread("advui") {}
 
@@ -3251,14 +3562,26 @@ void AdvUI::handleFromRadio(const meshtastic_FromRadio &fr)
         if (ok && routing.which_variant == meshtastic_Routing_error_reason_tag) {
             bool delivered = routing.error_reason == meshtastic_Routing_Error_NONE;
             ackMsg(p.decoded.request_id, delivered ? MSG_DELIVERED : MSG_FAILED, (uint8_t)routing.error_reason);
-            if (!delivered)
+            if (!delivered) {
                 handleTraceRoutingFail(p.decoded.request_id, (uint8_t)routing.error_reason);
+                handleNbrRoutingFail(p.decoded.request_id, (uint8_t)routing.error_reason);
+                handleActRoutingFail(p.decoded.request_id, (uint8_t)routing.error_reason);
+            }
         }
         return;
     }
 
     if (p.decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP) {
         handleTracePacket(p);
+        return;
+    }
+    if (p.decoded.portnum == meshtastic_PortNum_NEIGHBORINFO_APP) {
+        handleNeighborPacket(p);
+        return;
+    }
+    if (p.decoded.portnum == meshtastic_PortNum_TELEMETRY_APP || p.decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
+        p.decoded.portnum == meshtastic_PortNum_POSITION_APP) {
+        handleActReply(p);
         return;
     }
 
@@ -3660,18 +3983,21 @@ void AdvUI::openEntry(int s)
 
 // Removes every message of a conversation from the ring (compacting it), plus any
 // now-orphaned reactions, and persists. Channel = its broadcasts; DM = both directions.
-void AdvUI::openNodeInfo(int s)
+void AdvUI::openNodeMenu(int s)
 {
     if (s < chanCount)
-        return; // channels have no NodeInfoLite page
+        return; // channels have no per-node action menu
     meshtastic_NodeInfoLite *node = nodeAt(filtered[s - chanCount]);
     if (!node)
         return;
-    nodeReturn = (mode == MODE_PICKER) ? MODE_PICKER : MODE_NODES;
+    menuReturn = (mode == MODE_PICKER) ? MODE_PICKER : MODE_NODES;
+    nodeReturn = menuReturn;
     selectedChannel = -1;
     selectedNum = node->num;
+    actSel = 0;
+    actScroll = 0;
     infoScroll = 0;
-    mode = MODE_NODEINFO;
+    mode = MODE_NODEMENU;
 }
 
 void AdvUI::deleteConversation(const Conv &c)
@@ -3836,7 +4162,7 @@ void AdvUI::drawChats()
         g->setTextColor(0x8410);
         g->setCursor(6, 70);
         g->print("type a name to find a node");
-        drawFooter(g, "type find   Tab: all nodes");
+        drawFooter(g, "type find   Tab nodes   ESC off");
         if (g_volToastMs && millis() - g_volToastMs < 1500) {
             char vb[16];
             if (g_sfxVol)
@@ -3942,7 +4268,7 @@ void AdvUI::drawChats()
     if (confirmDel && sel < convCount)
         drawFooter(g, "Delete this chat? Enter = yes   ESC = no", 0xF800); // red
     else
-        drawFooter(g, "ENTER open  Del erase  Tab nodes");
+        drawFooter(g, "ENTER open  Del erase  Tab  ESC off");
 
     if (g_volToastMs && millis() - g_volToastMs < 1500) {
         char vb[16];
@@ -4070,7 +4396,7 @@ void AdvUI::drawNodeList()
         y += rowH;
     }
 
-    drawFooter(g, "Del filt  ENTER chat  ^ENT info");
+    drawFooter(g, "Del filt  ENTER chat  ^ENT menu");
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -4138,7 +4464,7 @@ void AdvUI::drawPicker()
         y += rowH;
     }
 
-    drawFooter(g, "ENTER chat  ^ENT info  ESC");
+    drawFooter(g, "ENTER chat  ^ENT menu  ESC");
 
     if (haveCanvas)
         canvas.pushSprite(0, 0);
@@ -4253,6 +4579,7 @@ void AdvUI::drawNodeInfo()
     }
 
     const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+    infoNumRows = nRows;
     if (infoScroll > nRows - maxRows)
         infoScroll = nRows > maxRows ? nRows - maxRows : 0;
     if (infoScroll < 0)
@@ -4287,7 +4614,235 @@ void AdvUI::drawNodeInfo()
         }
     }
 
-    drawFooter(g, "ESC  ENTER chat  T trace");
+    drawFooter(g, "ESC back  ENTER chat");
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+void AdvUI::drawNodeMenu()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Node actions");
+    {
+        char who[28];
+        meshtastic_NodeInfoLite *n = nodeByNum(selectedNum);
+        if (n && nodeListName(n)[0])
+            snprintf(who, sizeof(who), "%s", nodeListName(n));
+        else
+            snprintf(who, sizeof(who), "!%08x", (unsigned)selectedNum);
+        fitWidthEmotes(g, who, 120);
+        printLineEmotes(g, 236 - lineWidthEmotes(g, who), 2, who, 0xFFE0, 1);
+    }
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+    if (actSel < 0)
+        actSel = 0;
+    if (actSel >= NA_COUNT)
+        actSel = NA_COUNT - 1;
+    if (actSel < actScroll)
+        actScroll = actSel;
+    if (actSel >= actScroll + maxRows)
+        actScroll = actSel - maxRows + 1;
+
+    for (int r = 0; r < maxRows; r++) {
+        int i = actScroll + r;
+        if (i >= NA_COUNT)
+            break;
+        int y = top + r * rowH;
+        if (i == actSel)
+            g->fillRect(0, y - 1, 240, rowH, 0x2945);
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextSize(1);
+        g->setTextColor(0xFFFF);
+        g->setCursor(6, y + 1);
+        g->print(kNodeActLabel[i]);
+    }
+    drawFooter(g, "up/dn  ENTER run  ESC");
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+void AdvUI::drawActResult()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    const char *title = (actKind < NA_COUNT) ? kNodeActLabel[actKind] : "Action";
+    g->print(title);
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+    g->setTextSize(1);
+    int y = 20;
+    if (g_actState == ACT_WAIT) {
+        g->setTextColor(0xFFE0);
+        g->setCursor(6, y);
+        g->print("Waiting for reply...");
+        g->setFont(&lgfx::fonts::Font0);
+        g->setTextColor(0x8410);
+        g->setCursor(6, y + 20);
+        g->printf("%u s", (unsigned)((millis() - g_actStartMs) / 1000));
+    } else if (g_actState == ACT_ERR) {
+        g->setTextColor(0xF800);
+        g->setCursor(6, y);
+        g->print(g_actErr[0] ? g_actErr : "Failed");
+    } else {
+        g->setTextColor(0x07E0);
+        g->setCursor(6, y);
+        g->print("Done");
+        y += 18;
+        // Show whatever the DB now holds for this node.
+        meshtastic_NodeInfoLite *n = nodeByNum(g_actTarget);
+        if (actKind == NA_TELEM && nodeDB) {
+            meshtastic_DeviceMetrics dm;
+            if (nodeDB->copyNodeTelemetry(g_actTarget, dm)) {
+                char line[40];
+                g->setFont(&lgfx::fonts::Font0);
+                g->setTextColor(0xFFFF);
+                if (dm.has_battery_level) {
+                    snprintf(line, sizeof(line), "Battery  %u%%", (unsigned)dm.battery_level);
+                    g->setCursor(6, y);
+                    g->print(line);
+                    y += 14;
+                }
+                if (dm.has_voltage) {
+                    snprintf(line, sizeof(line), "Voltage  %.2f V", (double)dm.voltage);
+                    g->setCursor(6, y);
+                    g->print(line);
+                    y += 14;
+                }
+                if (dm.has_channel_utilization) {
+                    snprintf(line, sizeof(line), "ChUtil   %.1f%%", (double)dm.channel_utilization);
+                    g->setCursor(6, y);
+                    g->print(line);
+                    y += 14;
+                }
+                if (dm.has_air_util_tx) {
+                    snprintf(line, sizeof(line), "AirTx    %.1f%%", (double)dm.air_util_tx);
+                    g->setCursor(6, y);
+                    g->print(line);
+                    y += 14;
+                }
+                if (dm.has_uptime_seconds) {
+                    snprintf(line, sizeof(line), "Uptime   %uh", (unsigned)(dm.uptime_seconds / 3600));
+                    g->setCursor(6, y);
+                    g->print(line);
+                }
+            } else {
+                g->setFont(&lgfx::fonts::Font0);
+                g->setTextColor(0x8410);
+                g->setCursor(6, y);
+                g->print("(no metrics in DB yet)");
+            }
+        } else if ((actKind == NA_REQINFO || actKind == NA_XINFO) && n) {
+            g->setFont(&lgfx::fonts::Font0);
+            g->setTextColor(0xFFFF);
+            g->setCursor(6, y);
+            g->printf("Short  %s", n->short_name[0] ? n->short_name : "-");
+            y += 14;
+            g->setCursor(6, y);
+            g->printf("Long   %s", n->long_name[0] ? n->long_name : "-");
+        } else if (actKind == NA_XLOC && nodeDB) {
+            meshtastic_PositionLite pos;
+            g->setFont(&lgfx::fonts::Font0);
+            if (nodeDB->copyNodePosition(g_actTarget, pos) && (pos.latitude_i || pos.longitude_i)) {
+                g->setTextColor(0xFFFF);
+                g->setCursor(6, y);
+                g->printf("Lat  %.5f", pos.latitude_i * 1e-7);
+                y += 14;
+                g->setCursor(6, y);
+                g->printf("Lon  %.5f", pos.longitude_i * 1e-7);
+                if (pos.altitude) {
+                    y += 14;
+                    g->setCursor(6, y);
+                    g->printf("Alt  %dm", (int)pos.altitude);
+                }
+            } else {
+                g->setTextColor(0x8410);
+                g->setCursor(6, y);
+                g->print("Sent — no position reply yet");
+            }
+        }
+    }
+    drawFooter(g, g_actState == ACT_WAIT ? "ESC cancel" : "ESC back  R retry");
+    if (haveCanvas)
+        canvas.pushSprite(0, 0);
+}
+
+void AdvUI::drawNeighbors()
+{
+    lgfx::LGFXBase *g = haveCanvas ? static_cast<lgfx::LGFXBase *>(&canvas) : static_cast<lgfx::LGFXBase *>(&display);
+    g->fillScreen(0x0000);
+    g->setFont(&lgfx::fonts::Font0);
+    g->setTextSize(1);
+    g->setTextColor(0x07FF);
+    g->setCursor(4, 3);
+    g->print("Neighbors");
+    {
+        char who[28];
+        meshtastic_NodeInfoLite *n = nodeByNum(g_nbrTarget ? g_nbrTarget : selectedNum);
+        if (n && nodeListName(n)[0])
+            snprintf(who, sizeof(who), "%s", nodeListName(n));
+        else
+            snprintf(who, sizeof(who), "!%08x", (unsigned)(g_nbrTarget ? g_nbrTarget : selectedNum));
+        fitWidthEmotes(g, who, 120);
+        printLineEmotes(g, 236 - lineWidthEmotes(g, who), 2, who, 0xFFE0, 1);
+    }
+    g->drawFastHLine(0, 13, 240, 0x39C7);
+
+    if (g_nbrState == NBR_WAIT) {
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextColor(0xFFE0);
+        g->setCursor(6, 40);
+        g->print("Waiting...");
+        g->setFont(&lgfx::fonts::Font0);
+        g->setTextColor(0x8410);
+        g->setCursor(6, 60);
+        g->printf("%u s", (unsigned)((millis() - g_nbrStartMs) / 1000));
+        drawFooter(g, "ESC cancel");
+    } else if (g_nbrState == NBR_ERR) {
+        g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        g->setTextColor(0xF800);
+        g->setCursor(6, 40);
+        g->print(g_nbrErr[0] ? g_nbrErr : "Failed");
+        drawFooter(g, "ESC back  R retry");
+    } else {
+        int nCount = (int)g_nbrInfo.neighbors_count;
+        const int rowH = 15, top = 15, maxRows = (124 - top) / rowH;
+        if (nbrScroll > nCount - maxRows)
+            nbrScroll = nCount > maxRows ? nCount - maxRows : 0;
+        if (nbrScroll < 0)
+            nbrScroll = 0;
+        if (nCount == 0) {
+            g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+            g->setTextColor(0x8410);
+            g->setCursor(6, 40);
+            g->print("No neighbors");
+        }
+        for (int r = 0; r < maxRows; r++) {
+            int i = nbrScroll + r;
+            if (i >= nCount)
+                break;
+            int y = top + r * rowH;
+            char nm[16], line[40];
+            shortNameOf(g_nbrInfo.neighbors[i].node_id, nm, sizeof(nm));
+            snprintf(line, sizeof(line), "%s  %.1fdB", nm, (double)g_nbrInfo.neighbors[i].snr);
+            g->setFont(&lgfx::fonts::FreeSansBold9pt7b);
+            g->setTextColor(0xFFFF);
+            g->setCursor(6, y + 1);
+            g->print(line);
+        }
+        drawFooter(g, nCount > maxRows ? "up/dn  ESC  R retry" : "ESC back  R retry");
+    }
     if (haveCanvas)
         canvas.pushSprite(0, 0);
 }
@@ -6603,7 +7158,9 @@ void AdvUI::handleKey(char ch)
     // Key feedback first; later actions (send / delete) may override with a louder SFX.
     // On the Sound page itself stay quiet — Enter's toggle preview is the only cue.
     // Volume nudges play their own preview inside nudgeSfxVol.
-    if (mode != MODE_SNDPAGE && c != AdvKeyboard::kVolUp && c != AdvKeyboard::kVolDown) {
+    // Chats-home blank is silent (like locking a phone) — skip the cancel beep.
+    bool chatsBlank = esc && mode == MODE_CHATS && !confirmDel;
+    if (mode != MODE_SNDPAGE && c != AdvKeyboard::kVolUp && c != AdvKeyboard::kVolDown && !chatsBlank) {
         if (c == AdvKeyboard::kLongEsc)
             playSfx(SFX_CONFIRM); // opens Settings
         else if (c == AdvKeyboard::kLang || c == AdvKeyboard::kNodeInfo)
@@ -6623,6 +7180,13 @@ void AdvUI::handleKey(char ch)
         setScroll = 0;
         setSection = -1;
         mode = MODE_SETTINGS;
+        return;
+    }
+
+    // Chats home: short ESC blanks the screen (any key wakes). Long-press still
+    // opens Settings; during delete-confirm Esc stays "no" (handled below).
+    if (chatsBlank) {
+        screenSleep();
         return;
     }
 
@@ -7011,9 +7575,31 @@ void AdvUI::handleKey(char ch)
     if (mode == MODE_REBOOT)
         return; // rebooting shortly; ignore input
 
+    if (mode == MODE_NODEMENU) {
+        if (esc) {
+            mode = menuReturn;
+            return;
+        }
+        if (up) {
+            if (actSel > 0)
+                actSel--;
+            return;
+        }
+        if (down) {
+            if (actSel < NA_COUNT - 1)
+                actSel++;
+            return;
+        }
+        if (enter) {
+            runNodeAction(actSel);
+            return;
+        }
+        return;
+    }
+
     if (mode == MODE_NODEINFO) {
         if (esc) {
-            mode = nodeReturn;
+            mode = MODE_NODEMENU;
             return;
         }
         if (up) {
@@ -7023,13 +7609,8 @@ void AdvUI::handleKey(char ch)
         }
         if (down) {
             const int maxRows = (124 - 15) / 15;
-            const int nRows = 12;
-            if (infoScroll < nRows - maxRows)
+            if (infoNumRows > maxRows && infoScroll < infoNumRows - maxRows)
                 infoScroll++;
-            return;
-        }
-        if (c == 't' || c == 'T') {
-            startTrace(selectedNum);
             return;
         }
         if (enter) {
@@ -7052,11 +7633,47 @@ void AdvUI::handleKey(char ch)
         return;
     }
 
+    if (mode == MODE_ACTRESULT) {
+        if (esc) {
+            g_actState = ACT_IDLE;
+            mode = MODE_NODEMENU;
+            return;
+        }
+        if ((c == 'r' || c == 'R') && g_actState != ACT_WAIT && actKind >= NA_TELEM) {
+            runNodeAction(actKind);
+            return;
+        }
+        return;
+    }
+
+    if (mode == MODE_NEIGHBORS) {
+        if (esc) {
+            if (g_nbrState == NBR_WAIT)
+                g_nbrState = NBR_IDLE;
+            mode = MODE_NODEMENU;
+            return;
+        }
+        if ((c == 'r' || c == 'R') && g_nbrState != NBR_WAIT) {
+            startNeighborReq(g_nbrTarget ? g_nbrTarget : selectedNum);
+            return;
+        }
+        if (up && g_nbrState == NBR_DONE) {
+            if (nbrScroll > 0)
+                nbrScroll--;
+            return;
+        }
+        if (down && g_nbrState == NBR_DONE) {
+            nbrScroll++;
+            return;
+        }
+        return;
+    }
+
     if (mode == MODE_TRACE) {
         if (esc) {
             if (g_traceState == TRACE_WAIT)
                 g_traceState = TRACE_IDLE; // abandon in-flight wait
-            mode = MODE_NODEINFO;
+            mode = MODE_NODEMENU;
             return;
         }
         if ((c == 'r' || c == 'R') && g_traceState != TRACE_WAIT) {
@@ -7417,7 +8034,7 @@ void AdvUI::handleKey(char ch)
         }
         if (c == AdvKeyboard::kNodeInfo) {
             if (sel < total)
-                openNodeInfo(sel);
+                openNodeMenu(sel);
             return;
         }
         if (enter) {
@@ -7466,7 +8083,7 @@ void AdvUI::handleKey(char ch)
     }
     if (c == AdvKeyboard::kNodeInfo) {
         if (sel < total)
-            openNodeInfo(sel);
+            openNodeMenu(sel);
         return;
     }
     if (enter) {
@@ -7825,12 +8442,24 @@ int32_t AdvUI::runOnce()
     }
     blePump(); // drain the companion link's FromRadio stream (no-op when not connected)
 
-    // Traceroute: timeout the wait, and refresh the elapsed-seconds display.
+    // Traceroute / neighbors / action-result: timeout the wait, refresh elapsed UI.
     if (g_traceState == TRACE_WAIT) {
         if (millis() - g_traceStartMs > kTraceTimeoutMs)
             finishTraceFail("No response");
         if (mode == MODE_TRACE)
-            uiDirty = true; // tick the "Tracing… Ns" counter
+            uiDirty = true;
+    }
+    if (g_nbrState == NBR_WAIT) {
+        if (millis() - g_nbrStartMs > kNbrTimeoutMs)
+            finishNbrFail("No response");
+        if (mode == MODE_NEIGHBORS)
+            uiDirty = true;
+    }
+    if (g_actState == ACT_WAIT) {
+        if (millis() - g_actStartMs > kActTimeoutMs)
+            finishActFail("No response");
+        if (mode == MODE_ACTRESULT)
+            uiDirty = true;
     }
 
     // Keep the volume toast painted, then clear it once it expires.
@@ -7874,7 +8503,8 @@ int32_t AdvUI::runOnce()
     // from a non-key path (auto-jump, PIN popups), a live screen (splash timing,
     // scan hits, link counters), or the ~10 s refresh for battery %/ages. Idle
     // frames cost a full 32 KB render + SPI push at 5 Hz otherwise.
-    bool liveScreen = !splashDone || mode == MODE_BLESCAN || mode == MODE_BLELINK;
+    bool liveScreen = !splashDone || mode == MODE_BLESCAN || mode == MODE_BLELINK || mode == MODE_TRACE ||
+                      mode == MODE_NEIGHBORS || mode == MODE_ACTRESULT;
     if (!(uiDirty || liveScreen || mode != lastDrawnMode || millis() - lastDrawMs > 10000)) {
 #ifdef HAS_I2S
         if (g_sfxPlaying)
@@ -7894,8 +8524,14 @@ int32_t AdvUI::runOnce()
         drawKbMissing(); // wrong device: a clear notice beats a dead keyboard
     else if (mode == MODE_PICKER)
         drawPicker();
+    else if (mode == MODE_NODEMENU)
+        drawNodeMenu();
     else if (mode == MODE_NODEINFO)
         drawNodeInfo();
+    else if (mode == MODE_ACTRESULT)
+        drawActResult();
+    else if (mode == MODE_NEIGHBORS)
+        drawNeighbors();
     else if (mode == MODE_TRACE)
         drawTrace();
     else if (mode == MODE_NODE || mode == MODE_COMPOSE)
@@ -7967,6 +8603,10 @@ class AdvRxModule : public MeshModule
             return false;
         return p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP ||
                p->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP ||
+               p->decoded.portnum == meshtastic_PortNum_NEIGHBORINFO_APP ||
+               p->decoded.portnum == meshtastic_PortNum_TELEMETRY_APP ||
+               p->decoded.portnum == meshtastic_PortNum_NODEINFO_APP ||
+               p->decoded.portnum == meshtastic_PortNum_POSITION_APP ||
                (p->decoded.portnum == meshtastic_PortNum_ROUTING_APP && p->decoded.request_id);
     }
 
